@@ -13,26 +13,61 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
 import { logDebug } from "./debug.js";
-import { stateManager, playerLabel, charLabel } from "./stateManager.js";
+import { stateManager, playerLabel, charLabel, playerNames } from "./stateManager.js";
+import { bondDefs, ensureBond, isPlayerSheet, matchDef, initialStage } from "./bonds.js";
 import { progression } from "./progression.js";
-import { GM_SCHEMA, CHARACTER_CONTAINERS, defaultEntry } from "./schemas.js";
-import { parseAttrs } from "./toolParser.js";
+import { GM_SCHEMA, CHARACTER_CONTAINERS, CONTAINER_TYPES, defaultEntry } from "./schemas.js";
+import { parseAttrs, decodeEntities } from "./toolParser.js";
+import { chronoConfig, repairDate, parseTimeHM, pad2 } from "./chrono.js";
 import { sendRequestViaProfile, resolveWizardProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock, getScenarioBriefText, setScenarioBrief } from "./scenarioBrief.js";
+import { gmSettings, containerEnabled } from "./features.js";
+import { hasTemplate, syncTemplate, templatePromptBlock, TEMPLATE_CONTAINERS } from "./cardTemplates.js";
 
 const MAX_ROSTER = 24;
 const MAX_LIST = 20;
 
-const RESPONSE_SHAPE = [
+// Wire tag -> container, for the tab-toggle gates (item -> inventory...).
+const TAG_CONTAINERS = Object.fromEntries(Object.entries(GM_SCHEMA).map(([type, def]) => [type, def.container]));
+
+// Systems the chat's feature mode hides are never prompted and never kept:
+// a hidden tab is untracked, so generating its entries is wasted tokens.
+export function wireTagEnabled(tag) {
+    if (tag === "warning") return !!gmSettings().feature_warnings;
+    if (tag === "progression") return !!gmSettings().feature_progression;
+    if (tag === "bonds" || tag === "bond") return !!gmSettings().feature_bonds;
+    if (tag === "clock") return !!gmSettings().feature_chrono;
+    if (tag === "plan") return !!gmSettings().feature_chrono && chronoConfig(stateManager.getData()).plans_on;
+    const container = TAG_CONTAINERS[tag];
+    return container ? containerEnabled(container) : true;
+}
+
+// Response-shape lines minus the ones for disabled tags.
+export function shapeLines(lines) {
+    return lines.filter(l => {
+        const m = /^<(\w+)/.exec(l);
+        return !m || wireTagEnabled(m[1]);
+    }).join("\n");
+}
+
+// Proposed standard card — only asked for when the chat has none yet.
+const CARD_SHAPE_LINE = '<card><resource name="Health" min="0" max="100" description="..."/><attribute name="Strength" description="..."/><trait name="Mood" description="How they feel right now; shifts with events" always_inject="true"/></card> <!-- STANDARD CARD: the entries EVERY party character carries (no values here) -->';
+const CARD_RULE = "\n- STANDARD CARD: list ONCE in <card> the resources, attributes and details that EVERY party character shares (the scenario's stat block: Health, Stamina, Mood...), with names, ranges and descriptions (for a detail: what it tracks). Mark always_inject=\"true\" on the entries the story must see every turn — usually the details (clothing, mood, appearance). Every <char> then carries all of them with its own values; role-specific extras (a gunner's Ammo) stay on that character only. Omit <card> when the characters share nothing.";
+
+const RESPONSE_SHAPE_LINES = [
     '<setup name="<short scenario title>">',
+    CARD_SHAPE_LINE,
     "<party> <!-- FULLY tracked characters, at most the given party cap -->",
     '<char name="..." level="N"> <!-- level: progression level when a <progression> block is proposed (see rules); omit it without progression -->',
     '<resource name="Health" value="80" min="0" max="100" description="..."/> <!-- max: plain number, OR a formula with Level / attribute names (e.g. "100+(Level*10)") for stats meant to grow with level; the description of anything that changes on its own states the drift rate (e.g. "rises 1 per scene; a meal resets it") -->',
     '<attribute name="Strength" value="5" description="..."/>',
+    '<trait name="Clothing" value="Grey wool coat, scuffed boots"/> <!-- free-text detail the story keeps changing: clothing, appearance, mood, current goal -->',
     '<item name="Rope" qty="1" description="..."/>',
     '<skill name="Fireball" cost="10 Mana" cooldown="2" description="..."/> <!-- cooldown in messages; 0 or omitted = always ready -->',
     '<passive name="Tough" ptype="stat" description="..."/> <!-- ptype: special|stat -->',
     '<status name="Dazed" modifiers="Aim -2" effect="..."/> <!-- TEMPORARY conditions only, removed when they end -->',
+    '<bond stage="Known" values="Trust=45, Affection=60"/> <!-- where THIS character stands with the player (never on the player\'s own character) -->',
     "</char>",
     "</party>",
     '<ally name="..." note="<one line: who they are, why they matter>"/>',
@@ -40,14 +75,23 @@ const RESPONSE_SHAPE = [
     '<custom name="Seeds" value="Pouch" description="..."/> <!-- gimmick, objective, clock or note -->',
     '<progression enabled="true" exp_base="100" exp_growth="1.10" max_level="90" skill_points="1" bonus_every="5" attr_points="0" attr_cost_every="10" attr_starting_budget="20">EXP guidelines: dynamic grants + level tiers (see rules)</progression>',
     '<warning name="Food" text="<under 15 words, imminent need>"/>',
+    '<bonds><bar name="Trust" start="20" close="0.5" romance="0.3" hostility="-0.4" description="..."/><bar name="Affection" start="15" close="0.7" romance="0.8" hostility="-0.3" description="..."/></bonds> <!-- the chat\'s relationship bars, 0-100; omit when the input lists BOND BARS -->',
+    '<clock date="MM/DD/YYYY" time="HH:MM"/> <!-- the in-fiction date and 24h time where the story stands; omit when the input says CLOCK: SET -->',
+    '<plan title="<what, with whom, where>" date="MM/DD/YYYY" time="HH:MM">short note</plan> <!-- arrangements the scenario already made; time/date optional -->',
+    "<brief>2-6 plain sentences: premise, tone, how the world works, what the stakes are</brief>",
     "</setup>",
-].join("\n");
+];
 
-const SYSTEM_PROMPT_HEADER = [
+// card: true when the LLM may propose a standard card (the chat has none).
+function responseShape(card) {
+    return shapeLines(card ? RESPONSE_SHAPE_LINES : RESPONSE_SHAPE_LINES.filter(l => l !== CARD_SHAPE_LINE));
+}
+
+const systemPromptHeader = card => [
     "You are the setup engine of a tabletop-style roleplay tracker.",
     "You receive a scenario description (and possibly the recent chat) and propose the tracked setup for it.",
     "Respond with ONLY the <setup> XML block (no markdown fences, no prose), with this shape:",
-    RESPONSE_SHAPE,
+    responseShape(card),
     "",
     "Rules:",
     "- PARTY vs ROSTER: only characters who actively adventure with the player get a full party sheet. Every other named ally (gacha rosters can be DOZENS) goes to roster as a one-liner. Respect the party cap.",
@@ -66,14 +110,15 @@ const SYSTEM_PROMPT_HEADER = [
     "- PROGRESSION: include <progression> ONLY when the scenario implies growth over time (combat, leveling, long campaigns). Set max_level to the world's level cap (infer from context/lorebook; otherwise 99). Keep exp_growth LOW — compounding is brutal: 1.10 or less for caps of 30+, 1.05 or less for caps of 50+, never above 1.25 — and calibrate exp_base (EXP for the first level-up) so the PACE is right, not the growth. Set skill_points per level (bonus_every: +1 extra point every N levels, 0 = off). Attribute points are a second currency the PLAYER spends to raise attributes: attr_points per level (0 = off), attr_cost_every (raising costs +1 extra point per N current value, 0 = flat), attr_starting_budget (the TOTAL attribute points a fresh level-1 character should have). Omit the tag for purely casual scenarios.",
     "- EXP GUIDELINES (the tag's text) must be DYNAMIC, never a static table — grants scale with level so late levels stay reachable. Template: a per-level grant formula ('standard victory over a level-L foe = L*10 EXP' — pick the factor so 3 standard victories roughly cover the next level-up at mid levels), difficulty multipliers (minion = half or less, elite = x2, boss = x3-4), EXP buffs (clever solutions, quests, great play = +25-50%), and 3-4 named TIER anchors matching the world's seniority ladder ('fresh recruit = 1, seasoned soldier = 20, veteran knight = 45, legendary hero = max_level'). Example: 'Standard victory = level*10 EXP; minion half, elite x2, boss x3; quests +50%. Tiers: recruit=1, soldier=20, knight=45, legendary hero=90.'",
     "- LEVELS: when you propose a <progression> block, EVERY <char> carries a level attribute that matches their background — level 1 ONLY for genuine beginners (fresh recruits, newly awakened heroes); veterans, career soldiers, established mages and mid-campaign joiners sit higher, using the tier anchors from the EXP guidelines. max_level is the hard cap — no character sits above it. Scale each character's attribute totals and core resources to their level (roughly attr_starting_budget plus attr_points per level above 1) so an experienced fighter never reads like a raw recruit.",
+    "- BRIEF: the <brief> is the scenario explanation every other engine of this game reads before judging anything. Plain, factual, no purple prose: premise, tone (grim, cozy, comedic...), how the world works (magic, tech, economy, danger level), and what the player is up against. When a SCENARIO BRIEF is given in the input, keep its facts — the player wrote it.",
     "- Omit tags that do not apply (an empty <setup> is valid). Never invent entries outside the given shapes.",
-].join("\n");
+].join("\n") + (card ? CARD_RULE : "");
 
-const REFINE_PROMPT_HEADER = [
+const refinePromptHeader = card => [
     "You are the setup engine of a tabletop-style roleplay tracker, running a REFINEMENT pass on an earlier proposal.",
     "You receive the CURRENT proposal (XML), the scenario and refinement feedback, and return an IMPROVED proposal.",
     "Respond with ONLY the <setup> XML block (no markdown fences, no prose), with this shape:",
-    RESPONSE_SHAPE,
+    responseShape(card),
     "",
     "Rules:",
     "- DEPTH OVER BREADTH: replace generic/shallow entries with concrete, scenario-grounded ones. Every value must be deliberate.",
@@ -89,16 +134,34 @@ const REFINE_PROMPT_HEADER = [
     "- sharedResources stay party-wide and user-managed (money, food, expendables) — keep always_inject: true ONLY on the one whose value is relevant almost every turn (e.g. money); custom features stay AI-managed PARTY-WIDE entries — gimmicks, objectives, clocks, or hidden notes (secrets, plans, leads; visible in the Custom tab, never relationship/intimacy meters or per-character stats); warnings stay minimalist imminent-need remarks about the whole party, under 15 words.",
     "- If the scenario implies survival pressure (food, water, enemies, territory), keep it tangible through sharedResources + warnings for the group and per-character resources/statuses for individual states. If it is purely casual, keep the setup minimal.",
     "- Preserve the <progression> block exactly as given unless the feedback asks to change it.",
+    "- Keep the <brief> (plain scenario explanation: premise, tone, world rules, stakes); sharpen it only where it is vague or the feedback asks.",
     "- LEVELS: keep each <char>'s level attribute from the current proposal unless the feedback asks to change it.",
     "- OWNERSHIP TEST — apply to EVERY shared/custom/warning entry: if it is about ONE named character (their hunger, health, mood, condition, stats), MOVE it onto that character's sheet as a resource/attribute/status. Party-wide entries must be true for the whole group and must not name a single character.",
     "- Omit tags that do not apply (an empty <setup> is valid). Never invent entries outside the given shapes.",
-].join("\n");
+].join("\n") + (card ? CARD_RULE.replace("list ONCE", "keep (or, when missing, list ONCE)") : "");
 
 //
 
 // Field keys per type, derived from the schema registry (id excluded).
 export function fieldKeysFor(type) {
     return GM_SCHEMA[type].fields.map(f => f.key);
+}
+
+// Sheet containers this chat tracks (tab toggles hide the rest).
+export function promptContainers() {
+    return CHARACTER_CONTAINERS.filter(c => containerEnabled(c));
+}
+
+// "ENTRY FIELD SHAPES" prompt line for every sheet container, from the schema.
+export function entryFieldShapes() {
+    const shapes = promptContainers().map(c => {
+        const type = CONTAINER_TYPES[c];
+        const extra = type === "passive" ? " (ptype: special|stat)" : "";
+        return `${type} {${fieldKeysFor(type)}}${extra}`;
+    });
+    const off = CHARACTER_CONTAINERS.filter(c => !containerEnabled(c)).map(c => CONTAINER_TYPES[c]);
+    return `ENTRY FIELD SHAPES: ${shapes.join(", ")}. always_inject=true ONLY on the rare entry the story needs in view EVERY turn (e.g. a worn outfit in a romance, money in a heist).`
+        + (off.length ? ` NOT TRACKED in this chat (never propose): ${off.join(", ")}.` : "");
 }
 
 export function recentChatLines(count) {
@@ -135,9 +198,12 @@ async function collectContext(scenarioText, { skipCharacters = false, improvedGr
             ]
             : [
                 `PARTY CAP: ${partyCap} full character sheets maximum.`,
-                `ENTRY FIELD SHAPES: resource {${fieldKeysFor("resource")}}, attribute {${fieldKeysFor("attribute")}}, item {${fieldKeysFor("item")}}, skill {${fieldKeysFor("skill")}}, passive {${fieldKeysFor("passive")}} (ptype: special|stat), status {${fieldKeysFor("status")}}.`,
+                entryFieldShapes(),
+                ...templatePromptBlock(d, escAttr),
+                ...bondsContextLines(skipCharacters),
                 "SCALING RESOURCES: every combat/effort-capable character ALWAYS carries the core resources Health and Stamina, plus Mana when magic or powers fit their role; a core resource's max may be a formula mixing Level AND attribute names (e.g. \"100+(Level*10)\", \"80+(Endurance*25)\") so it grows with the character — reserve formulas for 1-2 of those core stats when growth is implied; situational resources (Ammo, Stress) stay plain numbers.",
             ]),
+        ...chronoContextLines(),
         "",
         "EXISTING SETUP (names only — avoid duplicates unless asked):",
         "<existing>",
@@ -150,6 +216,8 @@ async function collectContext(scenarioText, { skipCharacters = false, improvedGr
         `SCENARIO DESCRIPTION:`,
         String(scenarioText || "(none provided — infer from the recent chat)"),
     ];
+    const brief = scenarioBriefBlock();
+    if (brief) blocks.push("", brief);
 
     // Deep context (setting-gated): character card, persona, author's note and
     // activated World Info — so lorebook-defined casts and settings are known.
@@ -216,24 +284,34 @@ export function sanitizeProposal(parsed) {
                 char.buildNote = String(raw.buildNote || raw.note || "").slice(0, 400);
             }
             for (const container of CHARACTER_CONTAINERS) {
-                const type = Object.keys(GM_SCHEMA).find(t => GM_SCHEMA[t].container === container);
-                char[container] = sanitizeList(type, raw[container]);
+                // Hidden containers stay empty — they are untracked here.
+                char[container] = containerEnabled(container) ? sanitizeList(CONTAINER_TYPES[container], raw[container]) : [];
+            }
+            if (wireTagEnabled("bond") && raw.bond && typeof raw.bond === "object") {
+                char.bond = { stage: String(raw.bond.stage || "").slice(0, 40), label: String(raw.bond.label || "").slice(0, 160), values: String(raw.bond.values || "").slice(0, 300) };
             }
             return char;
         })
         .filter(Boolean);
 
     const roster = sanitizeList("roster", parsed.roster, MAX_ROSTER);
-    const sharedResources = sanitizeList("shared", parsed.sharedResources);
-    const custom = sanitizeList("custom", parsed.custom);
-    const warnings = (Array.isArray(parsed.warnings) ? parsed.warnings : [])
+    const sharedResources = wireTagEnabled("shared") ? sanitizeList("shared", parsed.sharedResources) : [];
+    const custom = wireTagEnabled("custom") ? sanitizeList("custom", parsed.custom) : [];
+    const warnings = (wireTagEnabled("warning") && Array.isArray(parsed.warnings) ? parsed.warnings : [])
         .map(w => (w?.name ? { name: String(w.name).slice(0, 40), text: String(w.text || "").slice(0, 120) } : null))
         .filter(Boolean)
         .slice(0, MAX_LIST);
 
+    // Proposed standard card (null when absent or empty).
+    let card = null;
+    if (parsed.card && typeof parsed.card === "object") {
+        card = Object.fromEntries(TEMPLATE_CONTAINERS.map(k => [k, sanitizeList(CONTAINER_TYPES[k], parsed.card[k])]));
+        if (!TEMPLATE_CONTAINERS.some(k => card[k].length)) card = null;
+    }
+
     // Per-scenario progression config (optional; null when not proposed).
     let progression = null;
-    if (parsed.progression && typeof parsed.progression === "object") {
+    if (wireTagEnabled("progression") && parsed.progression && typeof parsed.progression === "object") {
         const raw = parsed.progression;
         const num = (v, def, min) => {
             const n = Number(v);
@@ -253,14 +331,57 @@ export function sanitizeProposal(parsed) {
         };
     }
 
+    // Proposed relationship bars (empty when absent or Bonds are off).
+    const bonds = (wireTagEnabled("bonds") && Array.isArray(parsed.bonds) ? parsed.bonds : [])
+        .map(b => {
+            const name = String(b?.name || "").trim().slice(0, 40);
+            if (!name) return null;
+            const start = Math.trunc(Number(b.start));
+            // Weights left out stay undefined: bondConfig fills them (preset
+            // bar of the same name, else a plain closeness bar).
+            const w = v => (v === undefined || v === "" || !Number.isFinite(Number(v)) ? undefined : Math.min(1, Math.max(-1, Number(v))));
+            return {
+                name, start: Number.isFinite(start) ? Math.min(100, Math.max(0, start)) : 20, description: String(b.description || "").slice(0, 300),
+                weight: w(b.close ?? b.weight), romance: w(b.romance), hostility: w(b.hostility),
+            };
+        })
+        .filter(Boolean)
+        .slice(0, 8);
+
+    // Starting clock (null when absent, unusable or Time is off).
+    let clock = null;
+    if (wireTagEnabled("clock") && parsed.clock && typeof parsed.clock === "object") {
+        const date = repairDate(parsed.clock.date);
+        const t = parseTimeHM(parsed.clock.time ?? "12:00");
+        if (date && t !== null) clock = { date, time: `${pad2(Math.floor(t / 60))}:${pad2(t % 60)}` };
+    }
+    const plans = (wireTagEnabled("plan") && Array.isArray(parsed.plans) ? parsed.plans : [])
+        .map(p => {
+            const title = String(p?.title || "").trim().slice(0, 120);
+            if (!title) return null;
+            return {
+                title,
+                date: String(p.date || "").replace(/^MM\/DD\/YYYY$/i, "").trim().slice(0, 20),
+                time: String(p.time || "").replace(/^HH:MM$/i, "").trim().slice(0, 10),
+                note: String(p.note || "").trim().slice(0, 300),
+            };
+        })
+        .filter(Boolean)
+        .slice(0, 6);
+
     return {
         scenarioName: String(parsed.scenario_name || "Scenario").slice(0, 80),
+        bonds,
+        clock,
+        plans,
         party,
         roster,
         sharedResources,
         custom,
         warnings,
         progression,
+        card,
+        brief: String(parsed.brief || "").slice(0, 2000),
     };
 }
 
@@ -288,7 +409,7 @@ export function parseSetupXml(text) {
     };
 
     // Party characters with nested container entries.
-    const CONTAINER_TAGS = { resource: "resources", attribute: "attributes", item: "inventory", skill: "skills", passive: "passives", status: "statuses" };
+    const CONTAINER_TAGS = Object.fromEntries(Object.entries(PROMPT_CONTAINER_TAGS).map(([container, tag]) => [tag, container]));
     const charRe = /<char\b([^>]*?)\/>|<char\b([^>]*?)>([\s\S]*?)<\/char>/gi;
     let m;
     while ((m = charRe.exec(inner)) !== null) {
@@ -302,11 +423,33 @@ export function parseSetupXml(text) {
             let e;
             while ((e = entryRe.exec(body)) !== null) char[container].push(parseAttrs(e[1]));
         }
+        // How this character feels about the player (Bonds).
+        const bondMatch = /<bond\b([^>]*?)\/?>/i.exec(body);
+        if (bondMatch) char.bond = parseAttrs(bondMatch[1]);
         parsed.party.push(char);
     }
 
     // Party-level tags — scanned outside <char> blocks to avoid double-counts.
-    const stripped = inner.replace(/<char\b[^>]*?\/>|<char\b[^>]*?>[\s\S]*?<\/char>/gi, " ");
+    let stripped = inner.replace(/<char\b[^>]*?\/>|<char\b[^>]*?>[\s\S]*?<\/char>/gi, " ");
+
+    // Standard card: the shared stat block (resource/attribute/trait tags).
+    const cardMatch = /<card\b[^>]*>([\s\S]*?)<\/card>/i.exec(stripped);
+    if (cardMatch) {
+        parsed.card = { resources: [], attributes: [], traits: [] };
+        for (const [tag, key] of [["resource", "resources"], ["attribute", "attributes"], ["trait", "traits"]]) {
+            const re = new RegExp(`<${tag}\\b([^>]*?)(?:\\/>|>[\\s\\S]*?<\\/${tag}>)`, "gi");
+            while ((m = re.exec(cardMatch[1])) !== null) parsed.card[key].push(parseAttrs(m[1]));
+        }
+        stripped = stripped.replace(cardMatch[0], " ");
+    }
+    // The chat's relationship bars (Bonds).
+    const bondsMatch = /<bonds\b[^>]*>([\s\S]*?)<\/bonds>/i.exec(stripped);
+    if (bondsMatch) {
+        parsed.bonds = [];
+        const re = /<bar\b([^>]*?)(?:\/>|>[\s\S]*?<\/bar>)/gi;
+        while ((m = re.exec(bondsMatch[1])) !== null) parsed.bonds.push(parseAttrs(m[1]));
+        stripped = stripped.replace(bondsMatch[0], " ");
+    }
     for (const [tag, key] of [["ally", "roster"], ["shared", "sharedResources"], ["custom", "custom"], ["warning", "warnings"]]) {
         const re = new RegExp(`<${tag}\\b([^>]*?)(?:\\/>|>[\\s\\S]*?<\\/${tag}>)`, "gi");
         while ((m = re.exec(stripped)) !== null) parsed[key].push(parseAttrs(m[1]));
@@ -328,6 +471,18 @@ export function parseSetupXml(text) {
             attr_starting_budget: pa.attr_starting_budget,
             exp_guidelines: (progMatch[2] ?? "").trim(),
         };
+    }
+
+    const briefMatch = /<brief>([\s\S]*?)<\/brief>/i.exec(stripped);
+    if (briefMatch) parsed.brief = briefMatch[1].trim();
+
+    // Time: the starting clock and the plans already made.
+    const clockMatch = /<clock\b([^>]*?)\/?>/i.exec(stripped);
+    if (clockMatch) parsed.clock = parseAttrs(clockMatch[1]);
+    parsed.plans = [];
+    const planRe = /<plan\b([^>]*?)(?:\/>|>([\s\S]*?)<\/plan>)/gi;
+    while ((m = planRe.exec(stripped)) !== null) {
+        parsed.plans.push({ ...parseAttrs(m[1]), note: parseAttrs(m[1]).note ?? decodeEntities((m[2] ?? "").trim()) });
     }
 
     return parsed;
@@ -366,13 +521,66 @@ const IMPROVED_GROUNDS_RULE = [
     "  - CONSEQUENCES: the setup must imply that ignoring the pressure changes the scenario (deadlines pass, rivals act). Reflect that in custom features with states that can worsen.",
 ].join("\n");
 
+// Bonds rule: depends only on the chat's feature flag, so the system prompt
+// stays byte-identical across wizard runs (cache-first). Whether the chat
+// already HAS bars is said in the user message (bondsContextLines).
+const BONDS_RULE = [
+    "",
+    "- BONDS are active: they track where each NPC stands with the PLAYER'S character (never the reverse, never between NPCs).",
+    "  - <bonds>: 2-5 relationship bars that fit THIS scenario (a romance: Affection, Trust, Tension; a crime drama: Loyalty, Fear, Respect), each 0-100 with a start value for a stranger and a one-line, in-world description of what raises or lowers it. Each bar also weighs -1..1 into three scores: close (friendship ladder), romance (Crush) and hostility (Wary/Hostile); negative counts against. At least one bar needs a positive romance weight for romance to be possible. Skip <bonds> when the input lists the chat's BOND BARS — use those names exactly.",
+    "  - Every party <char> other than the player's own character gets one <bond>: a stage (Stranger, Neutral, Known, Friend, Best friend, Crush, Wary or Hostile) for the relationship as it stands, and values for EVERY bar that support that stage (strangers sit near the start values; old friends, rivals and lovers do not).",
+].join("\n");
+
+// Time rule: flag only (cache-stable, like BONDS_RULE); whether the clock is
+// already set and which plans exist go in the user message.
+const CHRONO_RULE = [
+    "",
+    "- TIME is active: the game keeps a world clock and the plans characters make itself.",
+    "  - <clock>: the in-fiction date (MM/DD/YYYY, a real 4-digit year that fits the setting) and 24h time where the story stands now, inferred from the scenario and chat (default 12:00). Skip it when the input says CLOCK: SET.",
+    "  - <plan>: 0-3 casual arrangements the scenario or chat ALREADY makes for the coming days (an appointment, a meeting, a dinner, an event someone expects), dated from the clock. None is the norm; never goals, quests or invented errands. Skip titles the input lists as EXISTING PLANS.",
+    "  - Clocks and appointments go in these tags — NEVER as <custom> entries.",
+].join("\n");
+
+function chronoWizard() {
+    return !!gmSettings().feature_chrono;
+}
+
+function chronoContextLines() {
+    if (!chronoWizard()) return [];
+    const cfg = chronoConfig(stateManager.getData());
+    const lines = [];
+    if (cfg.clock) lines.push(`CLOCK: SET (${cfg.clock.date} ${cfg.clock.time}) — do NOT propose <clock>.`);
+    const active = cfg.plans.filter(p => p.status === "active");
+    if (cfg.plans_on && active.length) lines.push(`EXISTING PLANS (do not repeat): ${active.map(p => p.title).join("; ")}`);
+    return lines;
+}
+
+function bondsWizard(skipCharacters) {
+    return !skipCharacters && !!gmSettings().feature_bonds;
+}
+
+// User-message side of the bonds rule: the chat's fixed bars, if any.
+function bondsContextLines(skipCharacters) {
+    if (!bondsWizard(skipCharacters)) return [];
+    const defs = bondDefs(stateManager.getData());
+    const player = playerLabel();
+    const lines = [`PLAYER CHARACTER (no <bond> for them): ${player}`];
+    if (defs.length) {
+        lines.push(`BOND BARS (fixed for this chat — do NOT propose <bonds>; use exactly these names in <bond values>): ${defs.map(x => `${x.name} (start ${x.start})`).join(", ")}`);
+    }
+    return lines;
+}
+
 // Runs the setup LLM call. Returns a sanitized proposal (for the review
 // modal) or null on failure.
 export async function generateProposal(scenarioText, { skipCharacters = false, improvedGrounds = false } = {}) {
     const s = extension_settings[extensionName];
     if (!s.enabled) return null;
     try {
-        const systemPrompt = SYSTEM_PROMPT_HEADER
+        const card = !skipCharacters && !hasTemplate(stateManager.getData());
+        const systemPrompt = systemPromptHeader(card)
+            + (bondsWizard(skipCharacters) ? BONDS_RULE : "")
+            + (chronoWizard() ? CHRONO_RULE : "")
             + (skipCharacters ? SKIP_CHARACTERS_RULE : "")
             + (improvedGrounds ? IMPROVED_GROUNDS_RULE : "");
         const proposal = await runSetupLLM(systemPrompt, await collectContext(scenarioText, { skipCharacters, improvedGrounds }));
@@ -405,8 +613,29 @@ function escAttr(v) {
         .replace(/"/g, "&" + "quot;");
 }
 
-// Container -> tag mapping for the LLM wire shape (proposals & references).
-const PROMPT_CONTAINER_TAGS = { resources: "resource", attributes: "attribute", inventory: "item", skills: "skill", passives: "passive", statuses: "status" };
+// Container -> tag mapping for the LLM wire shape (proposals & references),
+// derived from the schema so new sheet types ride along automatically.
+const PROMPT_CONTAINER_TAGS = Object.fromEntries(CHARACTER_CONTAINERS.map(c => [c, CONTAINER_TYPES[c]]));
+
+// Wire attributes of one entry: internal ids (entry + card field) and unset
+// inject flags stay out of the prompt (always_inject="false" is pure noise).
+const wireAttrs = e => Object.entries(e)
+    .filter(([k, v]) => k !== "id" && k !== "tid" && !((k === "always_inject" || k === "inject_description") && !v) && !(k === "description" && !v));
+
+// Container entries of one sheet as wire tags (tracked containers only).
+function sheetWireLines(c, oneLine = false) {
+    const lines = [];
+    for (const container of promptContainers()) {
+        const tag = PROMPT_CONTAINER_TAGS[container];
+        for (const e of c?.[container] || []) {
+            const attrs = wireAttrs(e)
+                .map(([k, v]) => `${k}="${escAttr(oneLine ? String(v ?? "").replace(/\s+/g, " ").trim() : v)}"`)
+                .join(" ");
+            lines.push(`<${tag} ${attrs}/>`);
+        }
+    }
+    return lines;
+}
 
 // Serializes a single character sheet to the LLM wire shape (internal ids
 // stripped) — used as reference context by the character generator.
@@ -416,45 +645,50 @@ export function characterToXml(c) {
     // (party AND enemies) keep it on the progression track; proposals carry
     // it as a plain field.
     const lvl = Math.trunc(Number(c?.level ?? c?.progression?.level));
-    const lines = [`<char name="${escAttr(c?.name)}"${Number.isFinite(lvl) && lvl >= 1 ? ` level="${lvl}"` : ""}>`];
-    for (const [container, tag] of Object.entries(PROMPT_CONTAINER_TAGS)) {
-        for (const e of c?.[container] || []) {
-            // Every field rides along (descriptions, costs, effects...) —
-            // whitespace collapsed so multi-line text stays single-line.
-            const attrs = Object.entries(e)
-                .filter(([k]) => k !== "id")
-                .map(([k, v]) => `${k}="${escAttr(String(v ?? "").replace(/\s+/g, " ").trim())}"`)
-                .join(" ");
-            lines.push(`<${tag} ${attrs}/>`);
-        }
-    }
-    lines.push("</char>");
-    return lines.join("\n");
+    // Every field rides along (descriptions, costs, effects...) — whitespace
+    // collapsed so multi-line text stays single-line.
+    return [
+        `<char name="${escAttr(c?.name)}"${Number.isFinite(lvl) && lvl >= 1 ? ` level="${lvl}"` : ""}>`,
+        ...sheetWireLines(c, true),
+        "</char>",
+    ].join("\n");
 }
 
 // Serializes a proposal back to the LLM wire shape (internal ids stripped).
 function proposalToPromptXml(p) {
     const lines = [`<setup name="${escAttr(p.scenarioName)}">`];
+    if (p.card) {
+        lines.push("<card>");
+        for (const k of TEMPLATE_CONTAINERS) {
+            for (const e of p.card[k] || []) {
+                lines.push(`<${CONTAINER_TYPES[k]} ${wireAttrs(e).filter(([key]) => key !== "value").map(([key, v]) => `${key}="${escAttr(v)}"`).join(" ")}/>`);
+            }
+        }
+        lines.push("</card>");
+    }
     for (const c of p.party || []) {
         // Level rides along (same as characterToXml) so refine passes see
         // and preserve the proposed progression tiers.
         const lvl = Math.trunc(Number(c.level));
         lines.push(`<char name="${escAttr(c.name)}"${Number.isFinite(lvl) && lvl >= 1 ? ` level="${lvl}"` : ""}>`);
-        for (const [container, tag] of Object.entries(PROMPT_CONTAINER_TAGS)) {
-            for (const e of c[container] || []) {
-                const attrs = Object.entries(e)
-                    .filter(([k]) => k !== "id")
-                    .map(([k, v]) => `${k}="${escAttr(v)}"`)
-                    .join(" ");
-                lines.push(`<${tag} ${attrs}/>`);
-            }
-        }
+        lines.push(...sheetWireLines(c));
+        if (c.bond) lines.push(`<bond stage="${escAttr(c.bond.stage || "")}" values="${escAttr(c.bond.values)}"/>`);
         lines.push("</char>");
+    }
+    if (p.bonds?.length) {
+        const wAttr = (k, v) => (v === undefined ? "" : ` ${k}="${escAttr(v)}"`);
+        lines.push(`<bonds>${p.bonds.map(b => `<bar name="${escAttr(b.name)}" start="${escAttr(b.start)}"${wAttr("close", b.weight)}${wAttr("romance", b.romance)}${wAttr("hostility", b.hostility)} description="${escAttr(b.description)}"/>`).join("")}</bonds>`);
     }
     for (const a of p.roster || []) lines.push(`<ally name="${escAttr(a.name)}" note="${escAttr(a.note)}"/>`);
     for (const r of p.sharedResources || []) lines.push(`<shared name="${escAttr(r.name)}" qty="${escAttr(r.qty)}" description="${escAttr(r.description)}" always_inject="${r.always_inject ? "true" : "false"}"/>`);
     for (const c of p.custom || []) lines.push(`<custom name="${escAttr(c.name)}" value="${escAttr(c.value)}" description="${escAttr(c.description)}"/>`);
     for (const w of p.warnings || []) lines.push(`<warning name="${escAttr(w.name)}" text="${escAttr(w.text)}"/>`);
+    if (p.brief) lines.push(`<brief>${escAttr(p.brief)}</brief>`);
+    if (p.clock) lines.push(`<clock date="${escAttr(p.clock.date)}" time="${escAttr(p.clock.time)}"/>`);
+    for (const pl of p.plans || []) {
+        const opt = [pl.date ? ` date="${escAttr(pl.date)}"` : "", pl.time ? ` time="${escAttr(pl.time)}"` : ""].join("");
+        lines.push(`<plan title="${escAttr(pl.title)}"${opt}>${escAttr(pl.note)}</plan>`);
+    }
     if (p.progression) {
         const g = p.progression;
         lines.push(`<progression enabled="${g.enabled !== false ? "true" : "false"}" exp_base="${escAttr(g.exp_base)}" exp_growth="${escAttr(g.exp_growth)}" max_level="${escAttr(g.max_level ?? 99)}" skill_points="${escAttr(g.skill_points_per_level)}" bonus_every="${escAttr(g.bonus_every)}" attr_points="${escAttr(g.attr_points_per_level)}" attr_cost_every="${escAttr(g.attr_cost_every)}" attr_starting_budget="${escAttr(g.attr_starting_budget)}">${escAttr(g.exp_guidelines || "")}</progression>`);
@@ -478,9 +712,12 @@ async function collectRefineContext(proposal, feedback, scenarioText, { skipChar
             ]
             : [
                 `PARTY CAP: ${partyCap} full character sheets maximum.`,
-                `ENTRY FIELD SHAPES: resource {${fieldKeysFor("resource")}}, attribute {${fieldKeysFor("attribute")}}, item {${fieldKeysFor("item")}}, skill {${fieldKeysFor("skill")}}, passive {${fieldKeysFor("passive")}} (ptype: special|stat), status {${fieldKeysFor("status")}}.`,
+                entryFieldShapes(),
+                ...templatePromptBlock(stateManager.getData(), escAttr),
+                ...bondsContextLines(skipCharacters),
                 "SCALING RESOURCES: every combat/effort-capable character ALWAYS carries the core resources Health and Stamina, plus Mana when magic or powers fit their role — restore any missing core resource; a core resource's max may be a formula mixing Level AND attribute names (e.g. \"100+(Level*10)\", \"80+(Endurance*25)\") so it grows with the character — reserve formulas for 1-2 of those core stats when growth is implied; situational resources (Ammo, Stress) stay plain numbers.",
             ]),
+        ...chronoContextLines(),
         "",
         "RECENT CHAT (context):",
         ...recentChatLines(s.wizard_chat_messages),
@@ -494,6 +731,8 @@ async function collectRefineContext(proposal, feedback, scenarioText, { skipChar
         "REFINEMENT FEEDBACK:",
         String(feedback || "(none — deepen the setup on your own judgment: richer sheets, deliberate values, no filler)"),
     ];
+    const brief = scenarioBriefBlock();
+    if (brief) blocks.push("", brief);
 
     // Deep context (setting-gated), same as the initial generation.
     if (s.deep_context) {
@@ -511,7 +750,10 @@ export async function refineProposal(proposal, feedback, scenarioText, { skipCha
     const s = extension_settings[extensionName];
     if (!s.enabled || !proposal) return null;
     try {
-        const systemPrompt = REFINE_PROMPT_HEADER
+        const card = !skipCharacters && !hasTemplate(stateManager.getData());
+        const systemPrompt = refinePromptHeader(card)
+            + (bondsWizard(skipCharacters) ? BONDS_RULE : "")
+            + (chronoWizard() ? CHRONO_RULE : "")
             + (skipCharacters ? SKIP_CHARACTERS_RULE : "")
             + (improvedGrounds ? IMPROVED_GROUNDS_RULE : "");
         const refined = await runSetupLLM(systemPrompt, await collectRefineContext(proposal, feedback, scenarioText, { skipCharacters, improvedGrounds }));
@@ -545,6 +787,13 @@ export function applyProposal(proposal, mode = "replace") {
         d.custom = [];
         d.warnings = [];
         d.activeCharacterId = null;
+        // A replaced scenario takes the proposal's relationship bars.
+        if (proposal.bonds?.length) stateManager.setBondDefs([]);
+        // The old cast's days and goals go with it; a proposed clock re-anchors.
+        const cc = chronoConfig(d);
+        cc.schedules = {};
+        cc.plans = [];
+        if (proposal.clock) cc.clock = null;
     }
 
     // Per-scenario progression config FIRST: replace resets it (absent = no
@@ -556,6 +805,19 @@ export function applyProposal(proposal, mode = "replace") {
     if (proposal.progression) {
         d.progression = { ...proposal.progression };
     }
+
+    // Standard card before the party, so every new character links to it.
+    // An existing card always wins (the wizard was told to follow it).
+    if (proposal.card && !hasTemplate(d)) {
+        syncTemplate(d, structuredClone(proposal.card));
+    }
+
+    // Relationship bars before the party, so each character's <bond> values
+    // resolve against them. A chat's existing bars always win.
+    if (proposal.bonds?.length && !bondDefs(d).length) {
+        stateManager.setBondDefs(proposal.bonds.map(b => ({ ...b })));
+    }
+    const players = playerNames();
 
     for (const raw of proposal.party || []) {
         const templateEntries = {};
@@ -574,6 +836,17 @@ export function applyProposal(proposal, mode = "replace") {
             char.needs_build = true;
             char.buildNote = String(raw.buildNote || raw.note || "");
         }
+        // Starting bond: "Bar=N" values matched to the chat's bars, then the
+        // proposed stage when those bars support it (else the best fit).
+        if (raw.bond && bondDefs(d).length && !isPlayerSheet(char, players)) {
+            const bond = ensureBond(char, d);
+            bond.label = String(raw.bond.label || "").trim();
+            for (const [, name, num] of String(raw.bond.values || "").matchAll(/([^,;=:]+?)\s*[=:]\s*(\d+)/g)) {
+                const def = matchDef(bondDefs(d), name);
+                if (def) bond.values[def.id] = Math.min(100, Math.max(0, Number(num)));
+            }
+            bond.stage = initialStage(d, char, raw.bond.stage);
+        }
     }
 
     for (const entry of proposal.roster || []) {
@@ -590,11 +863,25 @@ export function applyProposal(proposal, mode = "replace") {
         });
     }
     for (const entry of proposal.custom || []) {
-        stateManager.addCustomEntry({ name: entry.name, value: entry.value || "", description: entry.description || "" });
+        stateManager.addCustomEntry({ name: entry.name, value: entry.value || "", description: entry.description || "", always_inject: !!entry.always_inject });
     }
     for (const w of proposal.warnings || []) {
         stateManager.setWarning({ name: w.name, text: w.text });
     }
+    // Brief: the review modal decides (applyBrief — default on only when the
+    // chat has none). Without that flag, never overwrite the player's text.
+    const briefText = String(proposal.brief || "").trim();
+    const applyBrief = proposal.applyBrief ?? !getScenarioBriefText();
+    if (briefText && applyBrief) {
+        setScenarioBrief({ text: briefText });
+    }
+    // Time: the wizard anchors the clock only when the chat has none (after
+    // that the post-pass reports elapsed time); plans come after it so their
+    // dates repair against the anchored year.
+    if (proposal.clock && !chronoConfig(d).clock) {
+        stateManager.setClock(proposal.clock.date, proposal.clock.time, { silent: true });
+    }
+    for (const pl of proposal.plans || []) stateManager.addPlan(pl, { silent: true });
 
     stateManager.emitChange(mode === "replace" ? "wizard_replace" : "wizard_merge");
     logDebug(`setupWizard: proposal applied (${mode})`);

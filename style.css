@@ -405,6 +405,21 @@
     font-size: 12px;
 }
 
+/* Scenario brief (panel modal + wizard review). */
+.gm_brief_area {
+    width: 100%;
+    min-height: 10em;
+    box-sizing: border-box;
+    resize: vertical;
+}
+
+/* Always-inject marker: small pin after the entry name. */
+.gm_inject_pin {
+    margin-left: 5px;
+    font-size: 10px;
+    opacity: 0.55;
+}
+
 /* Skill cooldown badge: clock + number right after the skill name. Neutral
    when ready (shows the configured length), red while under cooldown
    (shows the messages left). */
@@ -537,13 +552,39 @@
     inset: 0;
     background-image: var(--gm-row-img, none);
     background-size: cover;
-    background-position: center 15%;
+    /* --gm-row-pos-y: per-character crop set in edit mode. */
+    background-position: center var(--gm-row-pos-y, 15%);
     filter: brightness(0.5) saturate(1.1);
     transition: filter 0.15s;
 }
 
-.gm_party_row:hover::before {
+.gm_party_row:hover::before,
+.gm_party_row.gm_banner_cropping::before {
     filter: brightness(0.68) saturate(1.15);
+}
+
+/* Edit-mode crop grip; touch-action:none so a touch drag pans the crop
+   instead of scrolling the list. */
+.gm_banner_crop_handle {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    margin-left: 6px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    cursor: ns-resize;
+    touch-action: none;
+    opacity: 0.8;
+}
+
+.gm_banner_crop_handle:hover,
+.gm_banner_cropping .gm_banner_crop_handle {
+    opacity: 1;
+    border-color: var(--gm-accent);
 }
 
 .gm_party_row:hover {
@@ -687,8 +728,23 @@
 
 .gm_sheet_top {
     display: flex;
-    gap: 8px;
+    flex-wrap: wrap;
+    gap: 6px 8px;
     align-items: center;
+}
+
+/* Sheet actions: tighter padding so Party + Pin + Move To + Preset + Edit
+   fit one row in a narrow panel; whatever still overflows wraps below. */
+.gm_sheet_top .gm_back_btn {
+    padding: 6px 10px;
+}
+
+/* Basic Stats: a divider between categories (resources, attributes,
+   details, bond). */
+.gm_stats_body > .gm_list + .gm_list {
+    border-top: 1px solid var(--gm-line);
+    margin-top: 12px;
+    padding-top: 10px;
 }
 
 /* ---------- settings warning banner ---------- */
@@ -752,6 +808,17 @@
     text-transform: uppercase;
     letter-spacing: 0.05em;
     opacity: var(--gm-muted);
+}
+
+.gm_field_check label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
+
+.gm_field_check input[type="checkbox"] {
+    margin: 0;
 }
 
 .gm_input {
@@ -1036,27 +1103,32 @@ textarea.gm_input {
 
 /* Notification highlights (notifications.js composes lines as HTML with
    these classes; all dynamic values are escaped before interpolation). */
-.gm_status_line .gm_n_name {
+.gm_status_line .gm_n_name,
+.gm_msg_log_line .gm_n_name {
     color: var(--gm-accent, var(--SmartThemeQuoteColor, #b58e5e));
     font-weight: 700;
 }
 
-.gm_status_line .gm_n_pos {
+.gm_status_line .gm_n_pos,
+.gm_msg_log_line .gm_n_pos {
     color: var(--gm-ok, #4caf7d);
     font-weight: 600;
 }
 
-.gm_status_line .gm_n_neg {
+.gm_status_line .gm_n_neg,
+.gm_msg_log_line .gm_n_neg {
     color: #e06c6c;
     font-weight: 600;
 }
 
-.gm_status_line .gm_n_val {
+.gm_status_line .gm_n_val,
+.gm_msg_log_line .gm_n_val {
     color: var(--SmartThemeBodyColor, #ddd);
     font-weight: 600;
 }
 
-.gm_status_line .gm_n_dim {
+.gm_status_line .gm_n_dim,
+.gm_msg_log_line .gm_n_dim {
     opacity: 0.7;
     font-weight: 400;
 }
@@ -1365,6 +1437,11 @@ textarea.gm_input {
 .gm_modal_overlay {
     position: fixed;
     inset: 0;
+    /* Explicit size: on some ST layouts the inset alone resolved to a
+       zero-height overlay and centered dialogs got clipped at the top. */
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
     /* Above the skill tree popup (10020) — wish/refine dialogs open from it. */
     z-index: 10030;
     display: flex;
@@ -1394,6 +1471,14 @@ textarea.gm_input {
 .gm_modal_hint {
     font-size: 12px;
     color: var(--SmartThemeEmColor, #999);
+}
+
+/* What the picked rule does, under its dropdown (combat rules dialog). */
+.gm_field_desc {
+    font-size: 11.5px;
+    line-height: 1.35;
+    opacity: var(--gm-muted);
+    margin: -2px 0 8px;
 }
 
 .gm_modal label {
@@ -1532,6 +1617,11 @@ textarea.gm_input {
 }
 
 /* ---------- Roster chips ---------- */
+/* Roster rotation pin (character page): highlighted while pinned. */
+.gm_back_btn.gm_pin_on {
+    color: var(--SmartThemeQuoteColor, #e8b04b);
+}
+
 .gm_roster_chips {
     display: flex;
     flex-wrap: wrap;
@@ -1886,6 +1976,54 @@ textarea.gm_input {
 .gm_player_row {
     flex-direction: row;
     margin-top: 8px;
+}
+
+/* Features drawer: per-chat mode rows + group subheads. */
+.gm_mode_row {
+    flex-direction: row;
+}
+
+.gm_mode_row label {
+    min-width: 5.5em;
+    text-transform: none;
+    font-size: inherit;
+    letter-spacing: normal;
+    text-align: left;
+    opacity: 1;
+}
+
+.gm_mode_row select {
+    min-width: 0;
+    margin: 0;
+}
+
+.gm_mode_row .menu_button {
+    margin: 0;
+    white-space: nowrap;
+}
+
+/* Chat Mode dialog: toggles changed away from the mode get an accent mark. */
+.gm_chat_mode_modal .gm_mode_row {
+    margin-bottom: 4px;
+}
+
+.gm_chat_mode_modal .gm_mode_changed span::after {
+    content: " •";
+    color: var(--SmartThemeQuoteColor);
+}
+
+.gm_feat_hint {
+    display: block;
+    margin: 6px 0 2px;
+    opacity: 0.7;
+}
+
+.gm_settings_subhead {
+    margin: 10px 0 2px;
+    padding-bottom: 2px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+    font-weight: bold;
+    opacity: 0.85;
 }
 
 .gm_player_row input[type="text"] {
@@ -3499,4 +3637,857 @@ body > #gm_spawn_chip {
     font-size: 10px;
     font-style: italic;
     opacity: 0.5;
+}
+
+/* ---------- Bonds (character page + dialog) ---------- */
+.gm_bond_label {
+    width: 100%;
+    margin-bottom: 6px;
+}
+
+.gm_bond_label_text {
+    font-style: italic;
+    opacity: 0.85;
+    margin-bottom: 6px;
+}
+
+.gm_bond_bars {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+
+.gm_bond_bar {
+    display: grid;
+    grid-template-columns: minmax(70px, 30%) 1fr auto;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+}
+
+.gm_bond_name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.gm_bond_track {
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--SmartThemeBodyColor, #ddd) 15%, transparent);
+    overflow: hidden;
+}
+
+.gm_bond_fill {
+    height: 100%;
+    background: var(--gm-accent, var(--SmartThemeQuoteColor, #b58e5e));
+}
+
+.gm_bond_value,
+.gm_bond_start {
+    width: 4.5em !important;
+    flex: none;
+}
+
+.gm_bond_value_text {
+    min-width: 2em;
+    text-align: right;
+    font-weight: 600;
+}
+
+.gm_bond_feelings {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-top: 8px;
+}
+
+.gm_bond_feeling {
+    padding: 4px 8px;
+    border-left: 2px solid var(--gm-accent, var(--SmartThemeQuoteColor, #b58e5e));
+    background: color-mix(in srgb, var(--SmartThemeBodyColor, #ddd) 5%, transparent);
+    border-radius: 0 4px 4px 0;
+}
+
+.gm_bond_feeling_top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+}
+
+.gm_bond_effect {
+    flex: 1;
+    opacity: 0.8;
+}
+
+.gm_bond_history {
+    margin-top: 6px;
+    font-size: 12px;
+}
+
+.gm_bond_history summary {
+    cursor: pointer;
+    opacity: 0.75;
+}
+
+.gm_bond_presets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 6px 0;
+}
+
+.gm_bonds_modal .gm_cap_wrap {
+    margin-left: 0;
+}
+
+/* Bar rows (dialog + wizard review): the description input spans the row. */
+.gm_bonds_modal .gm_entry_row > .gm_input,
+.gm_wizard_body .gm_entry_row > .gm_input {
+    width: 100%;
+    max-width: 100%;
+    box-sizing: border-box;
+}
+
+.gm_bonds_modal .gm_entry_main,
+.gm_wizard_body .gm_entry_main {
+    min-width: 0;
+}
+
+/* ---------- Message log (post-pass notifications under the AI message) ---------- */
+.gm_msg_log {
+    margin-top: 6px;
+    font-size: 12px;
+    border-left: 2px solid color-mix(in srgb, var(--gm-accent, var(--SmartThemeQuoteColor, #b58e5e)) 60%, transparent);
+    padding: 2px 8px;
+    opacity: 0.9;
+}
+
+.gm_msg_log summary {
+    cursor: pointer;
+    color: var(--SmartThemeEmColor, #aaa);
+    user-select: none;
+}
+
+.gm_msg_log_body {
+    padding-top: 4px;
+}
+
+.gm_msg_log_line {
+    color: var(--SmartThemeEmColor, #aaa);
+    padding: 1px 0;
+}
+
+/* Bonds v2: message-attached story line, stage row, weight fields. */
+.gm_bond_line {
+    margin-top: 6px;
+    font-size: 12px;
+    border-left: 2px solid color-mix(in srgb, #d9739a 60%, transparent);
+    padding: 2px 8px;
+    opacity: 0.9;
+}
+
+.gm_bond_line summary {
+    cursor: pointer;
+    color: var(--SmartThemeEmColor, #aaa);
+    user-select: none;
+}
+
+.gm_bond_line_body {
+    padding-top: 4px;
+    color: var(--SmartThemeEmColor, #aaa);
+    white-space: pre-wrap;
+}
+
+.gm_bond_stage {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 6px;
+}
+
+.gm_bond_stage_select {
+    width: auto !important;
+    flex: none;
+}
+
+.gm_bond_weights {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 10px;
+    margin-top: 4px;
+}
+
+.gm_bond_field {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 12px;
+    opacity: 0.9;
+}
+
+/* ---------- Time tab (clock, schedules, plans) ---------- */
+#gm_tab_content > .gm_list + .gm_list {
+    border-top: 1px solid var(--gm-line);
+    margin-top: 12px;
+    padding-top: 10px;
+}
+
+.gm_time_now {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    padding: 4px 2px 8px;
+}
+
+.gm_time_day {
+    font-weight: bold;
+    color: var(--gm-accent);
+}
+
+.gm_time_hm {
+    font-size: 1.6em;
+    font-variant-numeric: tabular-nums;
+    margin-left: auto;
+}
+
+.gm_time_lock {
+    opacity: var(--gm-muted);
+}
+
+.gm_time_set_row,
+.gm_time_nudges {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0;
+}
+
+.gm_time_set_row .gm_time_date_in {
+    flex: 1 1 110px;
+    min-width: 0;
+}
+
+.gm_time_set_row .gm_time_hm_in {
+    flex: 0 0 auto;
+    width: auto;
+}
+
+.gm_time_opts {
+    margin-top: 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.12);
+}
+
+.gm_time_opts > summary {
+    cursor: pointer;
+    padding: 5px 8px;
+    opacity: 0.85;
+    user-select: none;
+}
+
+.gm_time_opts[open] > summary {
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+}
+
+.gm_time_opt_body {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 6px 8px 8px;
+}
+
+.gm_time_opt_group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.gm_time_opt_title {
+    font-size: 0.8em;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.6;
+}
+
+.gm_time_opts .gm_time_opt {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 0;
+    padding: 2px 0;
+    font-size: 0.92em;
+}
+
+.gm_time_opts .gm_time_opt input {
+    flex: 0 0 auto;
+    margin: 0;
+}
+
+.gm_time_opt_off {
+    opacity: 0.45;
+}
+
+.gm_time_slots {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-top: 4px;
+}
+
+.gm_time_slot {
+    display: flex;
+    gap: 8px;
+    font-size: 0.92em;
+    padding: 1px 4px;
+    border-radius: 4px;
+}
+
+.gm_time_slot_t {
+    flex: 0 0 auto;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.75;
+}
+
+.gm_time_slot_past {
+    opacity: 0.45;
+}
+
+.gm_time_slot_now {
+    background: color-mix(in srgb, var(--gm-accent) 18%, transparent);
+    font-weight: bold;
+}
+
+.gm_time_plan_edit > .gm_input {
+    width: 100%;
+    box-sizing: border-box;
+    margin-top: 4px;
+}
+
+.gm_time_plan_edit .gm_entry_main {
+    min-width: 0;
+}
+
+.gm_time_plan_edit .gm_entry_main .gm_input {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.gm_time_plan_when {
+    display: flex;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.gm_time_plan_when > .gm_input {
+    flex: 1;
+    min-width: 0;
+}
+
+.gm_time_plan_overdue {
+    color: var(--gm-danger, #c07067);
+}
+
+.gm_time_past_plan {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.gm_time_past_plan > span {
+    flex: 1;
+}
+
+/* ---------- Injected-guidance editor (ui/promptEditor.js) ---------- */
+.gm_prompt_head {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.gm_prompt_text {
+    width: 100%;
+    box-sizing: border-box;
+    min-height: 220px;
+    resize: vertical;
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.gm_prompt_ph {
+    font-size: 11px;
+}
+
+.gm_prompt_btn {
+    margin-left: auto;
+}
+
+.gm_prompt_custom {
+    color: var(--gm-accent);
+}
+
+.gm_sheet_check {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 11px;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.gm_sheet_aka {
+    opacity: var(--gm-muted);
+    font-size: 11px;
+    font-style: italic;
+}
+
+.gm_trait_explain {
+    opacity: var(--gm-muted);
+    font-style: italic;
+}
+
+/* ---------- Contest (core/contest/): bubble roll lines, HUD, builder ---------- */
+.gm_combat_notes {
+    margin-top: 8px;
+    font-size: 11px;
+    opacity: 0.8;
+    font-variant-numeric: tabular-nums;
+}
+
+.gm_combat_roll {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 6px;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+}
+
+.gm_combat_roll_icon {
+    color: var(--gm-accent);
+}
+
+.gm_combat_roll_face {
+    min-width: 1.6em;
+    text-align: center;
+    font-weight: 700;
+    border-radius: 4px;
+    padding: 0 4px;
+    background: color-mix(in srgb, var(--gm-accent) 20%, transparent);
+}
+
+.gm_combat_roll_spinning .gm_combat_roll_face {
+    opacity: 0.7;
+}
+
+.gm_combat_roll_text {
+    opacity: 0.85;
+}
+
+.gm_combat_fx {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    margin-top: 4px;
+}
+
+.gm_combat_fx:empty {
+    display: none;
+}
+
+.gm_combat_fx_chip {
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--gm-line);
+    font-variant-numeric: tabular-nums;
+}
+
+.gm_contest_hud {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+    padding: 8px;
+    border: 1px solid color-mix(in srgb, var(--gm-accent) 45%, transparent);
+    border-radius: var(--gm-radius);
+    background: color-mix(in srgb, var(--gm-accent) 6%, transparent);
+}
+
+.gm_contest_head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.gm_contest_head b {
+    flex: 1 1 auto;
+}
+
+.gm_contest_order {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+    align-items: center;
+}
+
+.gm_contest_bars {
+    display: grid;
+    grid-template-columns: minmax(70px, max-content) 1fr max-content;
+    gap: 4px 8px;
+    align-items: center;
+    font-size: 12px;
+}
+
+.gm_contest_bar {
+    height: 6px;
+    border-radius: 3px;
+    background: color-mix(in srgb, var(--SmartThemeBodyColor, #ccc) 15%, transparent);
+    overflow: hidden;
+}
+
+.gm_contest_bar_fill {
+    height: 100%;
+    border-radius: 3px;
+    background: var(--gm-ok, #4caf7d);
+    transition: width 0.3s ease;
+}
+
+.gm_contest_enemy .gm_contest_bar_fill {
+    background: #e5484d;
+}
+
+.gm_contest_out {
+    opacity: var(--gm-muted);
+    text-decoration: line-through;
+}
+
+.gm_contest_num {
+    font-variant-numeric: tabular-nums;
+    opacity: 0.8;
+}
+
+.gm_contest_log_round {
+    font-size: 12px;
+    border-top: 1px solid var(--gm-line);
+    padding-top: 4px;
+}
+
+.gm_contest_log_row {
+    margin: 2px 0 0 8px;
+}
+
+.gm_contest_log_row .gm_contest_num {
+    margin-left: 4px;
+}
+
+/* ---------- Round cards (ui/roundCard.js) ---------- */
+.gm_rc_round {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12px;
+}
+
+.gm_rc_title {
+    font-weight: 700;
+    opacity: 0.85;
+}
+
+.gm_rc_order {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+.gm_rc_order_label {
+    opacity: var(--gm-muted);
+    margin-right: 2px;
+}
+
+.gm_rc_pill {
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--gm-line);
+}
+
+.gm_rc_arrow {
+    opacity: var(--gm-muted);
+}
+
+.gm_rc {
+    --gm-rc-tone: var(--gm-line);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 6px 8px;
+    border-left: 3px solid var(--gm-rc-tone);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--gm-rc-tone) 8%, transparent);
+}
+
+.gm_rc_tone_great { --gm-rc-tone: #3fb27f; }
+.gm_rc_tone_good { --gm-rc-tone: #4caf7d; }
+.gm_rc_tone_mixed { --gm-rc-tone: #d8a23a; }
+.gm_rc_tone_bad { --gm-rc-tone: #e07a5f; }
+.gm_rc_tone_awful { --gm-rc-tone: #e5484d; }
+
+.gm_rc_head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.gm_rc_badge {
+    font-weight: 700;
+    font-size: 11px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    color: #fff;
+    background: var(--gm-rc-tone);
+    white-space: nowrap;
+}
+
+.gm_rc_tone_great .gm_rc_badge::after {
+    content: " ★";
+}
+
+.gm_rc_move {
+    font-style: italic;
+    opacity: 0.85;
+}
+
+.gm_rc_against {
+    font-style: normal;
+    opacity: var(--gm-muted);
+}
+
+.gm_rc_meaning {
+    opacity: 0.8;
+}
+
+.gm_rc_story {
+    line-height: 1.35;
+}
+
+.gm_rc_roll {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    opacity: 0.75;
+    font-variant-numeric: tabular-nums;
+    cursor: help;
+}
+
+.gm_rc_fx {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.gm_rc_fx_row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+.gm_rc_fx_who {
+    font-weight: 600;
+    margin-right: 2px;
+}
+
+.gm_rc_fx_who::after {
+    content: ":";
+}
+
+.gm_rc_chip {
+    font-size: 11px;
+    padding: 0 6px;
+    border-radius: 999px;
+    border: 1px solid var(--gm-line);
+    font-variant-numeric: tabular-nums;
+}
+
+.gm_rc_hurt { border-color: #e5484d; color: #ff8a8d; }
+.gm_rc_heal { border-color: #4caf7d; color: #7fd4a4; }
+.gm_rc_cost { opacity: 0.7; }
+.gm_rc_status { border-color: #d8a23a; color: #e9c57a; }
+.gm_rc_out { border-color: #e5484d; background: #e5484d; color: #fff; font-weight: 700; }
+.gm_rc_info { border-style: dashed; }
+
+.gm_rc_tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 3px 8px;
+    font-size: 11px;
+    opacity: var(--gm-muted);
+}
+
+.gm_rc_tag::before {
+    content: "• ";
+}
+
+.gm_rc_event {
+    padding: 4px 8px;
+    border-radius: 4px;
+    border: 1px dashed var(--gm-accent);
+    font-weight: 600;
+}
+
+.gm_rc_notes {
+    font-size: 11px;
+    opacity: 0.8;
+}
+
+.gm_rc_notes summary {
+    cursor: pointer;
+    opacity: var(--gm-muted);
+}
+
+.gm_combat_group_carded .gm_dice_tier:not(.gm_dice_tier_win) {
+    display: none;
+}
+
+/* The round under the player's message. */
+.gm_round_file {
+    margin-top: 6px;
+    padding: 6px;
+    border: 1px solid var(--gm-line);
+    border-radius: var(--gm-radius);
+}
+
+/* Quick battle (inject/quickBattle.js): the input-bar toggle and the reply
+   that shows the round cards in place of a narrated message. */
+#gm_quick_battle {
+    opacity: 0.6;
+    transition: opacity 0.15s, color 0.15s;
+}
+#gm_quick_battle:hover {
+    opacity: 1;
+}
+#gm_quick_battle.gm_quick_on {
+    opacity: 1;
+    color: var(--SmartThemeQuoteColor, #e8a33d);
+    filter: drop-shadow(0 0 4px var(--SmartThemeQuoteColor, #e8a33d));
+}
+/* Router heat: hot is the quiet default; cold stands out (calls skipped). */
+#gm_router_heat {
+    opacity: 0.6;
+    transition: opacity 0.15s, color 0.15s;
+}
+#gm_router_heat:hover {
+    opacity: 1;
+}
+#gm_router_heat.gm_router_cold {
+    opacity: 1;
+    color: #7cc4f0;
+    filter: drop-shadow(0 0 4px #7cc4f0);
+}
+.gm_quick_mes .mes_text {
+    display: none !important;
+}
+.gm_quick_reply {
+    margin-top: 4px;
+}
+.gm_quick_over {
+    margin-top: 6px;
+    font-weight: 600;
+    text-align: center;
+}
+/* The reply below already shows this round: no second copy on the action.
+   A class set by inject/quickBattle.js, not :has(+ ...): a sibling :has makes
+   every chat DOM change re-check every message (long chats stall). */
+.mes.gm_quick_prev .gm_round_file {
+    display: none;
+}
+
+/* "Ask me": a question inside the combat bubble. */
+.gm_ask {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+    padding: 8px;
+    border: 1px solid var(--gm-accent);
+    border-radius: var(--gm-radius);
+    background: color-mix(in srgb, var(--gm-accent) 12%, transparent);
+}
+
+.gm_ask_text {
+    font-weight: 600;
+}
+
+.gm_ask_choices {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.gm_ask_choice {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    padding: 4px 10px;
+    margin: 0;
+}
+
+.gm_ask_choice small {
+    opacity: 0.75;
+}
+
+.gm_ask_auto {
+    outline: 2px solid var(--gm-accent);
+}
+
+.gm_ask_timer {
+    height: 3px;
+    border-radius: 2px;
+    background: var(--gm-accent);
+    width: 100%;
+    transition: width linear;
+}
+
+.gm_ask_hint {
+    font-size: 11px;
+    opacity: var(--gm-muted);
+}
+
+.gm_ruleset_tabs {
+    display: flex;
+    gap: 4px;
+    margin: 4px 0 6px;
+}
+
+.gm_ruleset_opts {
+    margin: 2px 0 6px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.gm_ruleset_opts input[type="number"] {
+    width: 70px;
+}
+
+.gm_hotbar_pill .gm_quick_badge {
+    margin-left: 4px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 10px;
+    background: var(--gm-accent);
+    color: #000;
+}
+
+.gm_hotbar_row.gm_quick_set .gm_hotbar_name {
+    color: var(--gm-accent);
+    font-weight: 700;
 }

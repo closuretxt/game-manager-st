@@ -8,6 +8,9 @@ import { saveSettingsDebounced } from "../../../../../script.js";
 import { extensionName, CHARACTER_STATES } from "./constants.js";
 import { CHARACTER_CONTAINERS, GM_SCHEMA, defaultEntry, genId } from "./schemas.js";
 import { resolveResourceMax } from "./resourceScaler.js";
+import { getTemplate, conformSheet, followsCard } from "./cardTemplates.js";
+import { bondConfig, bondSheets, ensureBond, isPlayerSheet, setBondStatus, endBondStatus, settleBondStatuses, setBondDefs, setBondStage, reviewBondStage, matchStage, stageOf } from "./bonds.js";
+import { PLAYER_OWNER, chronoConfig, setClock as chronoSetClock, advanceClock as chronoAdvance, setSchedule as chronoSetSchedule, addPlan as chronoAddPlan, updatePlan as chronoUpdatePlan, resolvePlan as chronoResolvePlan, parseTimeHM, repairDate, clockYear, pad2 } from "./chrono.js";
 import { logDebug } from "./debug.js";
 
 const _listeners = new Set();
@@ -23,6 +26,11 @@ export function playerLabel() {
     const custom = String(settings()?.player_label || "").trim();
     if (custom) return custom;
     return String(getContext()?.name1 || "Player");
+}
+
+// Every name the player's own character may go by (custom label + persona).
+export function playerNames() {
+    return [playerLabel(), getContext()?.name1].filter(Boolean);
 }
 
 // Speaker label for the AI's lines in the engines' prompt contexts —
@@ -88,7 +96,33 @@ function normalizeName(v) {
     return String(v ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 }
 
-function matchName(entries, name) {
+// Actor whose "also known as" list holds `name` (normalized), accepted only
+// when exactly one actor claims it. `aliasesOf` picks the list (roster
+// entries keep it on their sheet).
+function _byAlias(list, name, aliasesOf = x => x.aliases) {
+    const n = normalizeName(name);
+    if (!n) return null;
+    const hits = list.filter(x => (aliasesOf(x) || []).some(a => normalizeName(a) === n));
+    return hits.length === 1 ? hits[0] : null;
+}
+
+// Comma/newline separated text or a list -> trimmed, de-duplicated aliases
+// (never the character's own name).
+export function cleanAliases(value, ownName = "") {
+    const raw = Array.isArray(value) ? value : String(value ?? "").split(/[,;\n]/);
+    const seen = new Set([normalizeName(ownName)]);
+    const out = [];
+    for (const a of raw) {
+        const t = String(a ?? "").trim().slice(0, 60);
+        const n = normalizeName(t);
+        if (!n || seen.has(n)) continue;
+        seen.add(n);
+        out.push(t);
+    }
+    return out.slice(0, 12);
+}
+
+export function matchName(entries, name) {
     const list = Array.isArray(entries) ? entries : [];
     if (!list.length || name == null || String(name).trim() === "") return null;
     const raw = String(name).trim().toLowerCase();
@@ -185,6 +219,8 @@ export const stateManager = {
         if (!Array.isArray(d.custom)) d.custom = [];
         if (!Array.isArray(d.warnings)) d.warnings = [];
         if (!Array.isArray(d.threads)) d.threads = [];
+        // Scenario brief shared by every generation (core/scenarioBrief.js).
+        if (!d.scenario || typeof d.scenario !== "object") d.scenario = { text: "", inject: false };
         // Per-scenario progression config (EXP curve, skill points). Absent
         // until the wizard proposes it or the user sets it by hand.
         if (d.progression !== null && (typeof d.progression !== "object" || Array.isArray(d.progression))) {
@@ -216,6 +252,22 @@ export const stateManager = {
             }
             _normalizeProgression(c);
         }
+        // Benched sheets resolve like live ones (getSheet), so they carry an
+        // id and mirror the roster entry's name.
+        for (const r of d.roster) {
+            if (!r.sheet || typeof r.sheet !== "object") continue;
+            r.sheet.id = r.sheet.id || genId();
+            r.sheet.name = r.name;
+            for (const key of CHARACTER_CONTAINERS) {
+                if (!Array.isArray(r.sheet[key])) r.sheet[key] = [];
+            }
+            _normalizeProgression(r.sheet);
+        }
+        // Bonds (core/bonds.js): bar definitions + each existing bond.
+        bondConfig(d);
+        for (const c of bondSheets(d)) if (c.bond) ensureBond(c, d, false);
+        // Chronogram (core/chrono.js): clock, schedules, plans.
+        chronoConfig(d);
         if (!d.characters.some(c => c.id === d.activeCharacterId)) {
             d.activeCharacterId = d.characters[0]?.id ?? null;
         }
@@ -226,7 +278,11 @@ export const stateManager = {
         if (store) {
             store.data = _data;
             try {
-                getContext().saveMetadata();
+                // Debounced: saveMetadata writes the WHOLE chat file, and one
+                // post-pass can emit a dozen changes in a row.
+                const st = getContext();
+                if (typeof st.saveMetadataDebounced === "function") st.saveMetadataDebounced();
+                else st.saveMetadata();
             } catch (e) {
                 console.error("[Game Manager] saveMetadata failed:", e);
             }
@@ -267,7 +323,21 @@ export const stateManager = {
         const needle = String(idOrName ?? "").toLowerCase();
         return list.find(c => c.id === idOrName)
             || list.find(c => c.name.toLowerCase() === needle)
+            || _byAlias(list, idOrName)
             || null;
+    },
+
+    // "Also known as": other names the story uses for a character (titles,
+    // nicknames). Presence checks and LLM name lookups accept them; the
+    // tracked name stays the one tool tags must report.
+    setAliases(id, aliases) {
+        const c = this.getSheet(id);
+        if (!c) return false;
+        const list = cleanAliases(aliases, c.name);
+        if (list.length) c.aliases = list;
+        else delete c.aliases;
+        this.emitChange("aliases");
+        return true;
     },
 
     getActiveCharacter() {
@@ -282,7 +352,9 @@ export const stateManager = {
         }
     },
 
-    addCharacter(name, templateEntries = null) {
+    // link: follow the chat's standard card (core/cardTemplates.js). Defaults
+    // to on whenever the chat has a card; conversions pass false.
+    addCharacter(name, templateEntries = null, { link = true } = {}) {
         const d = this.getData();
         const char = { id: genId(), name };
         for (const key of CHARACTER_CONTAINERS) char[key] = [];
@@ -290,6 +362,11 @@ export const stateManager = {
             for (const key of CHARACTER_CONTAINERS) {
                 char[key] = (templateEntries[key] || []).map(e => structuredClone(e));
             }
+        }
+        const tpl = getTemplate(d);
+        if (link && tpl) {
+            char.template_link = true;
+            conformSheet(char, tpl);
         }
         d.characters.push(char);
         d.activeCharacterId = char.id;
@@ -311,14 +388,17 @@ export const stateManager = {
     // single rename entry point, usable from the UI and future agent calls;
     // the first argument resolves by id OR current name.
     renameCharacter(id, name) {
-        const needle = String(id ?? "").toLowerCase();
-        const c = this.getSheet(id)
-            || this.getData().roster.find(x => x.id === id || String(x.name).toLowerCase() === needle)
-            || null;
-        if (c && name) {
-            c.name = name;
-            this.emitChange("rename_character");
+        if (!name) return false;
+        const c = this.getCharacter(id) || this.getEnemy(id);
+        const r = c ? null : this._findRoster(id);
+        if (!c && !r) return false;
+        if (c) c.name = name;
+        else {
+            r.name = name;
+            if (r.sheet) r.sheet.name = name;
         }
+        this.emitChange("rename_character");
+        return true;
     },
 
     // Uploaded avatar: only the servable file URL is stored here (the
@@ -336,6 +416,16 @@ export const stateManager = {
         if (!c || !c.avatarFile) return;
         delete c.avatarFile;
         this.emitChange("clear_avatar");
+    },
+
+    // Vertical crop of the party-row banner, as a background-position-y
+    // percentage. null clears it back to the CSS default.
+    setCharacterBannerY(id, y) {
+        const c = this.getCharacter(id);
+        if (!c) return;
+        if (y == null) delete c.bannerY;
+        else c.bannerY = Math.max(0, Math.min(100, Math.round(y)));
+        this.emitChange("set_banner_y");
     },
 
     // ---------- per-character entries ----------
@@ -397,39 +487,359 @@ export const stateManager = {
     // Demotes a party character to the roster, KEEPING their full sheet so a
     // later promotion inherits the last state (mission-based party swaps:
     // mission -> demote -> weeks later -> promote -> same HP, items, skills).
+    // The WHOLE character is kept (progression, skill tree, state, avatar,
+    // pin), not only the containers: rotation benches and recalls characters
+    // automatically, and a round trip must lose nothing.
     demoteCharacter(characterId) {
+        const entry = this._bench(characterId);
+        if (entry) this.emitChange("demote_character");
+        return entry;
+    },
+
+    _bench(characterId) {
         const d = this.getData();
         const char = d.characters.find(c => c.id === characterId);
         if (!char) return null;
-        const sheet = {};
-        for (const key of CHARACTER_CONTAINERS) sheet[key] = structuredClone(char[key] || []);
         d.characters = d.characters.filter(c => c.id !== characterId);
         if (d.activeCharacterId === characterId) {
             d.activeCharacterId = d.characters[0]?.id ?? null;
         }
         const entry = defaultEntry("roster", { name: char.name, note: "" });
-        entry.sheet = sheet;
+        entry.sheet = structuredClone(char);
+        // The card link rides along so card edits keep reaching the sheet.
+        if (char.template_link) entry.template_link = true;
         d.roster.push(entry);
-        this.emitChange("demote_character");
         return entry;
     },
 
     // Promotes a roster ally to a fully tracked party character. Restores the
     // saved sheet when the ally was demoted from the party before; fresh
-    // wizard/roster allies start with an empty sheet.
-    promoteRosterEntry(id) {
+    // wizard/roster allies start with an empty sheet. `select` makes them the
+    // active character (manual promotes; rotation leaves the selection alone).
+    promoteRosterEntry(id, { select = true } = {}) {
         const d = this.getData();
         const entry = d.roster.find(x => x.id === id);
         if (!entry) return null;
-        d.roster = d.roster.filter(x => x.id !== id);
-        const char = this.addCharacter(entry.name, entry.sheet || null);
-        // Wizard-created allies promote with an empty sheet: carry the
-        // needs-build flag + note so the sheet view prompts an auto build.
-        if (entry.needs_build && !entry.sheet) {
-            char.needs_build = true;
-            char.buildNote = String(entry.note || "");
+        if (!entry.sheet) {
+            d.roster = d.roster.filter(x => x.id !== id);
+            const char = this.addCharacter(entry.name, null);
+            // Wizard-created allies promote with an empty sheet: carry the
+            // needs-build flag + note so the sheet view prompts an auto build.
+            if (entry.needs_build) {
+                char.needs_build = true;
+                char.buildNote = String(entry.note || "");
+            }
+            return char;
         }
+        const char = this._unbench(id, select);
+        this.emitChange("promote_roster");
         return char;
+    },
+
+    _unbench(id, select) {
+        const d = this.getData();
+        const entry = d.roster.find(x => x.id === id);
+        if (!entry?.sheet) return null;
+        d.roster = d.roster.filter(x => x.id !== id);
+        const char = structuredClone(entry.sheet);
+        char.name = entry.name;
+        if (!char.id || d.characters.some(c => c.id === char.id)) char.id = genId();
+        for (const key of CHARACTER_CONTAINERS) {
+            if (!Array.isArray(char[key])) char[key] = [];
+        }
+        _normalizeProgression(char);
+        _normalizeSkillTree(char);
+        // A demoted sheet keeps its own link choice (the entry is the truth:
+        // the card dialog may have changed it while benched).
+        if (entry.template_link) char.template_link = true;
+        else delete char.template_link;
+        this._conformLinked(char);
+        d.characters.push(char);
+        if (select || !d.activeCharacterId) d.activeCharacterId = char.id;
+        return char;
+    },
+
+    // Roster rotation (core/rosterRotation.js plan from the tracker's
+    // <scene_cast>): one change for the whole batch. Returns { out: [names], in: [names] }.
+    applyRotation(plan) {
+        const names = { out: [], in: [] };
+        for (const id of plan.out || []) {
+            const entry = this._bench(id);
+            if (entry) {
+                entry.rotated = true;
+                names.out.push(entry.name);
+            }
+        }
+        for (const id of plan.in || []) {
+            const char = this._unbench(id, false);
+            if (char) names.in.push(char.name);
+        }
+        if (names.out.length || names.in.length) this.emitChange("roster_rotation");
+        return names;
+    },
+
+    // Pinned characters never rotate out of the party.
+    setPinned(id, pinned) {
+        const char = this.getCharacter(id);
+        if (!char) return;
+        if (pinned) char.pinned = true;
+        else delete char.pinned;
+        this.emitChange("pin_character");
+    },
+
+    // ---------- bonds (core/bonds.js) ----------
+    // Characters (party or benched) that carry a bond: everyone but the
+    // player's own character.
+    bondHolders(playerNames = []) {
+        return bondSheets(this.getData()).filter(c => !isPlayerSheet(c, playerNames));
+    },
+
+    setBondDefs(defs) {
+        setBondDefs(this.getData(), defs);
+        this.emitChange("bond_defs");
+    },
+
+    setBondOptions({ inject, step, settle, notes, placement, reattach, thresholds } = {}) {
+        const cfg = bondConfig(this.getData());
+        if (inject !== undefined) cfg.inject = !!inject;
+        if (notes !== undefined) cfg.notes = String(notes ?? "").trim();
+        if (placement !== undefined) cfg.placement = placement;
+        if (step !== undefined) cfg.step = step;
+        if (settle !== undefined) cfg.settle = settle;
+        if (reattach !== undefined) cfg.reattach = reattach;
+        if (thresholds !== undefined) cfg.thresholds = { ...cfg.thresholds, ...thresholds };
+        bondConfig(this.getData());
+        this.emitChange("bond_options");
+    },
+
+    // Start of a post-pass: every holder gets a bond (bars at their start
+    // values) and statuses past the settle window settle. Returns
+    // [{ name, settled: [statusNames] }] for the notifications.
+    tickBonds(now, playerNames = []) {
+        const d = this.getData();
+        if (!bondConfig(d).defs.length) return [];
+        const out = [];
+        for (const c of this.bondHolders(playerNames)) {
+            ensureBond(c, d);
+            const settled = settleBondStatuses(d, c, now);
+            if (settled.length) out.push({ id: c.id, name: c.name, settled });
+        }
+        this.emitChange("bond_tick");
+        return out;
+    },
+
+    setBondLabel(id, label) {
+        const c = this.getSheet(id);
+        if (!c || !bondConfig(this.getData()).defs.length) return false;
+        const text = String(label ?? "").trim().slice(0, 160);
+        const bond = ensureBond(c, this.getData());
+        if (bond.label === text) return false;
+        bond.label = text;
+        this.emitChange("bond_label");
+        return true;
+    },
+
+    // Returns setBondStatus' result ({ action, status, shifts }) or null.
+    applyBondStatus(id, fields, now) {
+        const c = this.getSheet(id);
+        if (!c) return null;
+        const res = setBondStatus(this.getData(), c, fields, now);
+        if (res) this.emitChange("bond_status");
+        return res;
+    },
+
+    endBondStatus(id, name, now) {
+        const c = this.getSheet(id);
+        if (!c) return null;
+        const res = endBondStatus(this.getData(), c, name, now);
+        if (res) this.emitChange("bond_end");
+        return res;
+    },
+
+    // Manual bar edit (sheet, edit mode).
+    setBondValue(id, defId, value) {
+        const c = this.getSheet(id);
+        if (!c) return;
+        const bond = ensureBond(c, this.getData());
+        if (!(defId in bond.values)) return;
+        bond.values[defId] = Math.min(100, Math.max(0, Math.round(Number(value) || 0)));
+        this.emitChange("bond_value");
+    },
+
+    // The tracker's <bond_stage> (gated up, free down). Returns
+    // { from, to } or { rejected }.
+    applyBondStage(id, to, now) {
+        const c = this.getSheet(id);
+        if (!c) return { rejected: "no sheet" };
+        const res = setBondStage(this.getData(), c, to, now);
+        if (!res.rejected) this.emitChange("bond_stage");
+        return res;
+    },
+
+    // Manual stage pick (sheet, edit mode): the user is the GM, no gate.
+    setBondStageManual(id, to) {
+        const c = this.getSheet(id);
+        const key = matchStage(to);
+        if (!c || !key || !bondConfig(this.getData()).defs.length) return;
+        const bond = ensureBond(c, this.getData());
+        if (stageOf(c) === key) return;
+        bond.stage = key;
+        bond.graduated = false;
+        this.emitChange("bond_stage");
+    },
+
+    setBondGraduated(id, on) {
+        const c = this.getSheet(id);
+        if (!c?.bond) return;
+        c.bond.graduated = !!on;
+        this.emitChange("bond_stage");
+    },
+
+    // After the tracker's tags: demotions, the negative side, graduation.
+    // Returns [{ id, name, from?, to?, graduated? }] for the notifications.
+    reviewBondStages(now, playerNames = []) {
+        const d = this.getData();
+        if (!bondConfig(d).defs.length) return [];
+        const out = [];
+        for (const c of this.bondHolders(playerNames)) {
+            if (!c.bond) continue;
+            const res = reviewBondStage(d, c, now);
+            if (res) out.push({ id: c.id, name: c.name, ...res });
+        }
+        if (out.length) this.emitChange("bond_review");
+        return out;
+    },
+
+    // Records which message last carried each character's bond line.
+    markBondsAttached(ids, now) {
+        for (const id of ids) {
+            const c = this.getSheet(id);
+            if (c?.bond) c.bond.attachedAt = now;
+        }
+        if (ids.length) this.persist();
+    },
+
+    // ---------- chronogram (core/chrono.js) ----------
+    // Schedule owners = the present cast: the player first, then living party
+    // characters (benched ones are off-screen; their days wait until they
+    // return) plus `extra` sheets (benched characters present in the exchange).
+    // Player only unless the chat opted into party schedules.
+    chronoOwners(playerNames = [], extra = []) {
+        const owners = [{ key: PLAYER_OWNER, name: playerLabel() }];
+        if (!chronoConfig(this.getData()).schedules_party) return owners;
+        for (const c of [...(this.getData().characters || []), ...extra]) {
+            if (!c || c.state?.mode === "dead" || isPlayerSheet(c, playerNames)) continue;
+            if (owners.some(o => o.key === c.id)) continue;
+            owners.push({ key: c.id, name: c.name });
+        }
+        return owners;
+    },
+
+    // LLM owner name -> "player" | party/roster sheet id | null (untracked).
+    resolveChronoOwner(name, playerNames = []) {
+        const n = String(name ?? "").trim();
+        if (!n || /^(?:\{\{user\}\}|user|you|player)$/i.test(n)) return PLAYER_OWNER;
+        if (playerNames.some(p => String(p).toLowerCase() === n.toLowerCase())) return PLAYER_OWNER;
+        const sheet = this.getCharacter(n) || this._findRoster(n)?.sheet;
+        if (!sheet) return null;
+        return isPlayerSheet(sheet, playerNames) ? PLAYER_OWNER : sheet.id;
+    },
+
+    setChronoOptions(patch = {}) {
+        const c = chronoConfig(this.getData());
+        for (const k of ["locked", "schedules_on", "schedules_party", "plans_on", "inject_clock", "inject_schedules", "inject_plans"]) {
+            if (patch[k] !== undefined) c[k] = !!patch[k];
+        }
+        this.emitChange("chrono_options");
+    },
+
+    // Story-facing guidance of the <chronogram> block ("" = built-in).
+    setChronoGuide(text) {
+        chronoConfig(this.getData()).guide = String(text ?? "").trim();
+        this.emitChange("chrono_options");
+    },
+
+    // Absolute set (anchor or manual). opts.silent = the user's own edit.
+    setClock(date, time, opts = {}) {
+        const res = chronoSetClock(this.getData(), date, time);
+        if (res) this.emitChange("chrono_clock");
+        return res;
+    },
+
+    // Elapsed time (tracker deltas, manual nudges). Ignored while locked.
+    advanceClock(minutes, opts = {}) {
+        const d = this.getData();
+        if (chronoConfig(d).locked && !opts.force) return null;
+        const res = chronoAdvance(d, minutes);
+        if (res) this.emitChange("chrono_clock");
+        return res;
+    },
+
+    setSchedule(owner, date, entries) {
+        const res = chronoSetSchedule(this.getData(), owner, date, entries);
+        if (res) this.emitChange("chrono_schedule");
+        return res;
+    },
+
+    clearSchedule(owner, date) {
+        const days = chronoConfig(this.getData()).schedules[owner];
+        if (!days?.[date]) return;
+        delete days[date];
+        if (!Object.keys(days).length) delete chronoConfig(this.getData()).schedules[owner];
+        this.emitChange("chrono_schedule");
+    },
+
+    // Returns { plan, created } or null.
+    addPlan(fields, opts = {}) {
+        const res = chronoAddPlan(this.getData(), fields);
+        if (res?.created) this.emitChange("chrono_plan");
+        return res;
+    },
+
+    updatePlan(title, fields, opts = {}) {
+        const res = chronoUpdatePlan(this.getData(), title, fields);
+        if (res) this.emitChange("chrono_plan");
+        return res;
+    },
+
+    // outcome: kept | missed | cancelled | active.
+    resolvePlan(titleOrId, outcome, opts = {}) {
+        const res = chronoResolvePlan(this.getData(), titleOrId, outcome);
+        if (res) this.emitChange("chrono_plan");
+        return res;
+    },
+
+    // Manual edit (Time tab, edit mode). Unlike the tracker's update, an
+    // empty date/time clears it (the plan becomes undated / untimed).
+    editPlan(id, patch = {}) {
+        const d = this.getData();
+        const p = chronoConfig(d).plans.find(x => x.id === id);
+        if (!p) return;
+        if (patch.title !== undefined) p.title = String(patch.title).trim() || "Untitled";
+        if (patch.note !== undefined) p.note = String(patch.note).trim();
+        if (patch.date !== undefined) p.date = repairDate(patch.date, clockYear(d));
+        if (patch.time !== undefined) {
+            const t = parseTimeHM(patch.time);
+            p.time = t === null ? "" : `${pad2(Math.floor(t / 60))}:${pad2(t % 60)}`;
+        }
+        this.emitChange("chrono_plan");
+    },
+
+    removePlan(id) {
+        const c = chronoConfig(this.getData());
+        const before = c.plans.length;
+        c.plans = c.plans.filter(p => p.id !== id);
+        if (c.plans.length !== before) this.emitChange("chrono_plan");
+    },
+
+    // Roster entry by entry id, its sheet's id, or name.
+    _findRoster(idOrName) {
+        const needle = String(idOrName ?? "").toLowerCase();
+        const roster = this.getData().roster;
+        return roster.find(r => r.id === idOrName || (r.sheet && r.sheet.id === idOrName))
+            || roster.find(r => String(r.name).toLowerCase() === needle)
+            || _byAlias(roster, idOrName, r => r.sheet?.aliases)
+            || null;
     },
 
     // Overrides a character's (party or enemy) containers with the given
@@ -443,6 +853,7 @@ export const stateManager = {
         for (const key of CHARACTER_CONTAINERS) {
             char[key] = (sheet?.[key] || []).map(e => ({ ...structuredClone(e), id: genId() }));
         }
+        this._conformLinked(char);
         delete char.needs_build;
         delete char.buildNote;
         this.emitChange("apply_character_sheet");
@@ -475,9 +886,31 @@ export const stateManager = {
                 }
             }
         }
+        this._conformLinked(char);
         delete char.needs_build;
         delete char.buildNote;
         this.emitChange("merge_character_sheet");
+        return char;
+    },
+
+    // A (re)built sheet that follows the card gets every card field back —
+    // linked party sheets, and enemies when the chat's card covers them.
+    _conformLinked(char) {
+        const d = this.getData();
+        if (followsCard(d, char)) conformSheet(char, getTemplate(d));
+    },
+
+    // Links / unlinks a party character to the chat's standard card.
+    setTemplateLink(id, linked) {
+        const char = this.getCharacter(id);
+        if (!char) return null;
+        if (linked) {
+            char.template_link = true;
+            this._conformLinked(char);
+        } else {
+            delete char.template_link;
+        }
+        this.emitChange("template_link");
         return char;
     },
 
@@ -531,13 +964,21 @@ export const stateManager = {
         const needle = String(idOrName ?? "").toLowerCase();
         return list.find(c => c.id === idOrName)
             || list.find(c => c.name.toLowerCase() === needle)
+            || _byAlias(list, idOrName)
             || null;
     },
 
-    // Resolves any sheet holder (party character OR enemy) by id or name —
-    // used by the entry helpers and tool-tag scoping.
+    // Resolves any sheet holder (party character, enemy, or a benched roster
+    // sheet) by id or name — used by the entry helpers and tool-tag scoping,
+    // so the post-pass can update benched characters present in the scene.
     getSheet(idOrName) {
-        return this.getCharacter(idOrName) || this.getEnemy(idOrName);
+        const live = this.getCharacter(idOrName) || this.getEnemy(idOrName);
+        if (live) return live;
+        const r = this._findRoster(idOrName);
+        if (!r?.sheet) return null;
+        r.sheet.id = r.sheet.id || genId();
+        r.sheet.name = r.name;
+        return r.sheet;
     },
 
     // Creates an enemy, or restores its archived sheet when an enemy with the
@@ -549,6 +990,7 @@ export const stateManager = {
         if (archivedIdx !== -1) {
             const enemy = d.enemyArchive.splice(archivedIdx, 1)[0];
             d.enemies.push(enemy);
+            this._conformLinked(enemy);
             this.emitChange("restore_enemy");
             return enemy;
         }
@@ -560,6 +1002,7 @@ export const stateManager = {
             }
         }
         d.enemies.push(enemy);
+        this._conformLinked(enemy);
         this.emitChange("add_enemy");
         return enemy;
     },
@@ -613,7 +1056,8 @@ export const stateManager = {
         const sheet = {};
         for (const key of CHARACTER_CONTAINERS) sheet[key] = structuredClone(enemy[key] || []);
         d.enemies = d.enemies.filter(c => c.id !== id);
-        return this.addCharacter(enemy.name, sheet);
+        // A recruited enemy keeps its own sheet shape (link from the sheet view).
+        return this.addCharacter(enemy.name, sheet, { link: false });
     },
 
     // Party member defects to the enemy side — keeps their full sheet.
@@ -630,6 +1074,7 @@ export const stateManager = {
         const enemy = { id: genId(), name: char.name };
         for (const key of CHARACTER_CONTAINERS) enemy[key] = sheet[key];
         d.enemies.push(enemy);
+        this._conformLinked(enemy);
         this.emitChange("character_to_enemy");
         return enemy;
     },
@@ -643,7 +1088,7 @@ export const stateManager = {
         for (const key of CHARACTER_CONTAINERS) sheet[key] = structuredClone(enemy[key] || []);
         d.enemies = d.enemies.filter(c => c.id !== id);
         const entry = defaultEntry("roster", { name: enemy.name, note: "" });
-        entry.sheet = sheet;
+        entry.sheet = { ...sheet, id: enemy.id, name: enemy.name, progression: structuredClone(enemy.progression) };
         d.roster.push(entry);
         this.emitChange("enemy_to_roster");
         return entry;
@@ -800,6 +1245,24 @@ export const stateManager = {
         if (modifiers !== undefined && modifiers !== "") entry.modifiers = modifiers;
         if (effect !== undefined && effect !== "") entry.effect = effect;
         this.emitChange("update_status");
+        return true;
+    },
+
+    // AI-facing: create/update a free-text detail by name (Clothing, Mood...).
+    // An empty value clears the text but keeps the field — the field set is
+    // the sheet's structure, the text is what the story changes.
+    updateTrait(characterId, { name, value } = {}) {
+        if (!name || value === undefined) return false;
+        const char = this.getSheet(characterId);
+        if (!char) return false;
+        if (!Array.isArray(char.traits)) char.traits = [];
+        let entry = matchName(char.traits, name);
+        if (!entry) {
+            entry = defaultEntry("trait", { name });
+            char.traits.push(entry);
+        }
+        entry.value = String(value).trim();
+        this.emitChange("update_trait");
         return true;
     },
 

@@ -5,7 +5,8 @@
     "optional": [],
     "js": "index.js",
     "css": "style.css",
-    "author": "actua",
+    "generate_interceptor": "gmInterceptor",
+    "author": "closuretxt",
     "version": "1.75",
     "homePage": "https://github.com/closuretxt/game-manager-st"
 }

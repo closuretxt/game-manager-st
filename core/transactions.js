@@ -11,17 +11,22 @@
 
 import { extension_settings } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager, playerLabel, charLabel } from "./stateManager.js";
 import { captureSnapshot } from "./snapshots.js";
 import { queueHigh } from "./injection.js";
 import { sharedXml } from "./sheetXml.js";
-import { parseAttrs } from "./toolParser.js";
+import { parseAttrs, escAttr } from "./toolParser.js";
 import { resolveValue } from "./valueResolver.js";
 import { sendRequestViaProfile, resolvePremasterProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 import { statusBubble } from "../ui/statusBubble.js";
-import { recentMessages, sceneContextBlock } from "../util/chatStore.js";
+import { recentMessages, sceneContextBlock, storeMessageData } from "../util/chatStore.js";
+
+// This turn's transaction reports, keyed by the user message they belong to.
+let _txLines = { mesId: null, lines: [], ts: 0 };
 
 const SYSTEM_PROMPT = [
     "You are the game master's accountant for a tabletop-style roleplay session.",
@@ -70,7 +75,7 @@ function parseReply(text) {
 // it carries a non-zero delta the router already judged the transaction and
 // the specialist LLM call is skipped. Returns true if a transaction was applied.
 export async function runTransaction(resource, playerAction, mesId = null, plan = null) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.feature_transactions) return false;
     if (!resource) return false;
 
@@ -90,6 +95,8 @@ export async function runTransaction(resource, playerAction, mesId = null, plan 
             // the system message, after the accountant instructions —
             // plausible amounts depend on the setting's prices and economy.
             let systemContent = SYSTEM_PROMPT;
+            const brief = scenarioBriefBlock();
+            if (brief) systemContent += `\n\n${brief}`;
             if (s.deep_context_engines) {
                 const deep = await buildDeepContext(String(playerAction || ""));
                 if (deep) systemContent += `\n\n<deep_context>\n${deep}\n</deep_context>`;
@@ -113,12 +120,23 @@ export async function runTransaction(resource, playerAction, mesId = null, plan 
         const remaining = Math.max(0, current + tx);
         const net = current - remaining;
 
-        // Baseline snapshot so delete/swipe rolls the resource back too.
+        // Baseline on the USER message (the caller passes its id): deleting
+        // it refunds the spend, while a swipe of the reply keeps it — the
+        // reply's own baseline is captured later, after the payment.
         captureSnapshot(mesId);
         resource.qty = remaining;
         stateManager.emitChange("transaction");
 
-        queueHigh(`<transaction resource="${resource.name}" current="${current}" transaction="${net}" remaining="${remaining}">${comparison}</transaction>`);
+        // Signed like the docs and the tracker prompt: negative = spent.
+        const report = `<transaction resource="${escAttr(resource.name)}" current="${current}" transaction="${remaining - current}" remaining="${remaining}">${escAttr(comparison)}</transaction>`;
+        queueHigh(report);
+        // Persisted on the user message: a swipe after a reload replays the
+        // report instead of paying again (triggerWatcher recoverSwipePlan).
+        // A turn's transactions run back to back; an older list under the same
+        // id belongs to a deleted-and-resent message.
+        if (_txLines.mesId !== mesId || Date.now() - _txLines.ts > 120_000) _txLines = { mesId, lines: [], ts: Date.now() };
+        _txLines.lines.push(report);
+        if (mesId !== null && mesId !== undefined) storeMessageData(mesId, "gm_tx", [..._txLines.lines]);
         statusBubble.result(`${resource.name}: ${net >= 0 ? "-" : "+"}${Math.abs(net)} → ${remaining}${comparison ? ` · ${comparison}` : ""}`);
         logDebug(`transactions: ${resource.name} ${current} -> ${remaining} (${comparison})`);
         return true;

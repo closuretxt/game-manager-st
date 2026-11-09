@@ -23,15 +23,19 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { substituteParams } from "../../../../../script.js";
 import { extensionName } from "./constants.js";
+import { gmSettings, getContestRulesets } from "./features.js";
 import { storeActionData } from "../util/chatStore.js";
 import { logDebug } from "./debug.js";
-import { stateManager, playerLabel, charLabel } from "./stateManager.js";
+import { stateManager, playerLabel, charLabel, playerNames } from "./stateManager.js";
 import { sendRequestViaProfile, resolvePremasterProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 import { parseAttrs, escAttr, decodeEntities } from "./toolParser.js";
 import { itemXml, sharedXml, skillXml } from "./sheetXml.js";
 import { resolveResourceMax } from "./resourceScaler.js";
 import { valueGuidelines } from "./valueGuidelines.js";
+import { parseActs, parseContestTag } from "./contest/parse.js";
+import { enabledContestKinds } from "./contest/registry.js";
 
 import { recentMessages, sceneContextBlock } from "../util/chatStore.js";
 
@@ -98,6 +102,35 @@ const SYSTEM_PROMPT = [
     "- \"I do a backflip and I kill the wolf\" -> <roll needed=\"true\" title=\"Backflip Strike at the Wolf\"/> <rewrite text=\"I try to do a backflip and strike at the wolf\"/>",
 ].join("\n");
 
+const ACT_RULES = [
+    "ALLY ACTS (only together with <combat>):",
+    '<act actor="<party member name>" speed="<initiative, 0 if unknown>" title="<the move in 2-5 words>" after="<optional: the party member whose move this one follows up>"><intent line under 20 words: what they attempt and at whom></act>',
+    "- title is the move itself in 2-5 words, the skill's name when they use one (\"Frost Lance\", \"Cover the flank\"); the details go in the intent line.",
+    "- after=\"Name\" only when the act needs that party member's move to happen first (finishing what they opened, following up their shots); the round then resolves it right after theirs. Leave it out otherwise.",
+    "- One <act> for each party member (never the player's own character) whose behavior the player's action does NOT already cover. Members the player commanded, named or protected get NOTHING: never override the player's orders. Allies are friendly: they may coordinate with the player's move, cover them or follow their lead.",
+    "- Skip allies who cannot act (dazed, unconscious, state=\"ko\"/\"dead\") or have nothing sensible to do. Prefer a fitting READY skill (no * marker) over a plain attack and name it in the intent; never a skill on cooldown, never one they can't afford, never one not on their sheet.",
+    "- No <skill> suggestion together with <combat>: the combat round adjudicates skill uses itself.",
+].join("\n");
+
+// Contests besides fights (core/contest/: races, scored contests,
+// challenges). Only the kinds the chat enables are offered.
+const CONTEST_KIND_HINTS = {
+    race: 'kind="race": a race or chase — who gets there first (foot, horse, car, pursuit, escape)',
+    scores: 'kind="scores": a judged or scored competition — cooking, talent, cards, a game, an exam, a match',
+    challenge: 'kind="challenge": a sustained effort against a situation, no opponents — a climb, a heist, a ritual, a survival push, crafting under pressure',
+};
+
+function contestRules(kinds) {
+    return [
+        "CONTESTS BESIDES FIGHTS:",
+        '<contest kind="<kind>" rivals="<comma-separated rival names, if any>"/>   <contest round="false"/>   <contest_end/>',
+        ...kinds.map(k => `- ${CONTEST_KIND_HINTS[k]}`),
+        "- START one with <contest kind> when the player's action ENTERS such a contest (the starting gun, the first dish, the first handhold). rivals = the competitors on the other side, from the scene or the tracked enemies, by name; a challenge has none. Never for a contest only being talked about or planned.",
+        "- While one RUNS (<contest> in TRACKED STATE), every player message continues it by default: emit no <contest> tag. Emit <contest round=\"false\"/> when the message does not advance it (an aside, out-of-character talk, a pause the scene allows), and <contest_end/> when the scene leaves it (forfeit, interruption).",
+        "- Inside a running contest never emit <roll>: the contest round resolves the attempt. <act> entries for allies work here too. A real fight breaking out is still <combat>.",
+    ].join("\n");
+}
+
 //
 
 async function collectContext(playerAction) {
@@ -110,7 +143,7 @@ async function collectContext(playerAction) {
     // line per actor, tracked names as attribute keys, same dialect as the
     // post-pass snapshot.
     const d = stateManager.getData();
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     const parts = ['<state note="statuses as Name (modifiers); skills and inventory items carry their full descriptions; * = skill on cooldown">'];
 
     for (const c of d.characters || []) {
@@ -161,6 +194,14 @@ async function collectContext(playerAction) {
         }
     }
 
+    // A running race / scored contest / challenge: the router decides only
+    // whether this message continues it (the default), skips it or ends it.
+    const running = d.contest?.active && d.contest.kind !== "clash" ? d.contest : null;
+    if (s.feature_combat && running) {
+        const rivals = (running.rivals || []).join(", ");
+        parts.push(`<contest kind="${escAttr(running.kind)}" running="true" rounds_played="${Math.trunc(Number(running.round) || 0)}"${rivals ? ` rivals="${escAttr(rivals)}"` : ""}/>`);
+    }
+
     const blocks = [
         "TRACKED STATE (XML):",
         parts.join("\n"),
@@ -185,7 +226,7 @@ async function collectContext(playerAction) {
 // fast path. Returns a raw plan or null when no recognizable tag is present.
 function parseReply(text) {
     if (!text) return null;
-    const plan = { roll: null, combat: null, transactions: [], warnings: [], relevant: [], notes: [], skills: [], rewrite: null, nothing: /<nothing\b/i.test(text) };
+    const plan = { roll: null, combat: null, acts: [], transactions: [], warnings: [], relevant: [], notes: [], skills: [], rewrite: null, nothing: /<nothing\b/i.test(text) };
     let m;
 
     const rollM = text.match(/<roll\b([^>]*?)(?:\/>|>[\s\S]*?<\/roll>)/i);
@@ -208,6 +249,13 @@ function parseReply(text) {
             };
         }
     }
+
+    // Uncommanded allies' acts for the contest round (only kept with <combat>
+    // or a race / scored contest / challenge round).
+    plan.acts = parseActs(text);
+    const contestTag = parseContestTag(text);
+    plan.contest = contestTag.contest;
+    plan.contestEnd = contestTag.end;
 
     const txRe = /<transaction\b([^>]*?)(?:\/>|>[\s\S]*?<\/transaction>)/gi;
     while ((m = txRe.exec(text)) !== null) {
@@ -254,7 +302,7 @@ function parseReply(text) {
         if (rewrite) plan.rewrite = rewrite;
     }
 
-    const empty = !plan.roll && !plan.combat && !plan.transactions.length && !plan.warnings.length && !plan.relevant.length && !plan.notes.length && !plan.skills.length && !plan.rewrite;
+    const empty = !plan.roll && !plan.combat && !plan.contest && !plan.contestEnd && !plan.transactions.length && !plan.warnings.length && !plan.relevant.length && !plan.notes.length && !plan.skills.length && !plan.rewrite;
     if (empty && !plan.nothing) {
         logDebug("prePass: no recognizable plan tags in reply");
         return null;
@@ -266,8 +314,11 @@ function parseReply(text) {
 // dropped, strings trimmed, the nothing fast path computed.
 function sanitizePlan(parsed) {
     if (!parsed || typeof parsed !== "object") return null;
+    // <nothing/> still carries a <contest round="false"/>: a running contest
+    // must not continue by default on a message the router judged idle.
     if (parsed.nothing === true) {
-        return { roll: null, combat: null, transactions: [], warnings: [], relevant: [], notes: [], skills: [], rewrite: null, nothing: true };
+        const idle = parsed.contest?.round === false ? { kind: "", rivals: [], round: false } : null;
+        return { roll: null, combat: null, contest: idle, contestEnd: !!parsed.contestEnd, acts: [], transactions: [], warnings: [], relevant: [], notes: [], skills: [], rewrite: null, nothing: true };
     }
 
     const d = stateManager.getData();
@@ -281,7 +332,20 @@ function sanitizePlan(parsed) {
         ? { engaged: true, speed: Math.max(0, Math.trunc(Number(parsed.combat.speed) || 0)), reactive: parsed.combat.reactive === true }
         : null;
 
-    const roll = (!combat && parsed.roll && parsed.roll.needed === true)
+    // Races / scored contests / challenges: a start names an enabled kind; a
+    // running one continues by default (core/contest/quick.js), so only the
+    // round="false" opt-out matters without a kind.
+    const s0 = gmSettings();
+    const kinds = s0.feature_combat ? enabledContestKinds(getContestRulesets()).filter(k => k !== "clash") : [];
+    let contest = null;
+    if (parsed.contest?.round === false) contest = { kind: "", rivals: [], round: false };
+    else if (parsed.contest && kinds.includes(parsed.contest.kind)) {
+        contest = { kind: parsed.contest.kind, rivals: (parsed.contest.rivals || []).map(n => String(n).slice(0, 60)), round: true };
+    }
+    const contestEnd = !!parsed.contestEnd;
+    const contestRound = !!contest?.kind || (!!d.contest?.active && d.contest.kind !== "clash" && contest?.round !== false && !contestEnd);
+
+    const roll = (!combat && !contestRound && parsed.roll && parsed.roll.needed === true)
         ? { needed: true, title: String(parsed.roll.title || "Roll").slice(0, 80) }
         : null;
 
@@ -365,8 +429,23 @@ function sanitizePlan(parsed) {
 
     const rewrite = parsed.rewrite ? String(parsed.rewrite).trim().slice(0, 300) : null;
 
-    const nothing = !roll && !combat && !transactions.length && !warnings.length && !relevant.length && !notes.length && !skills.length && !rewrite;
-    return { roll, combat, transactions, warnings, relevant, notes, skills, rewrite, nothing };
+    // Ally acts ride only with a combat round, for tracked party members who
+    // can act; the player's own character never gets one (their message IS
+    // their act).
+    const players = new Set(playerNames().map(n => String(n).toLowerCase()));
+    const acts = (combat || contestRound) && gmSettings().feature_ally_ai
+        ? (Array.isArray(parsed.acts) ? parsed.acts : [])
+            .map(a => {
+                const char = findChar(a?.actor);
+                if (!char || char.state?.mode || players.has(String(char.name).toLowerCase())) return null;
+                return { actor: char.name, speed: Math.max(0, Math.trunc(Number(a.speed) || 0)), title: String(a.title || "").slice(0, 80), text: String(a.text || "").slice(0, 200), target: String(a.target || "").slice(0, 80) };
+            })
+            .filter(Boolean)
+            .slice(0, 8)
+        : [];
+
+    const nothing = !roll && !combat && !contest?.kind && !contestEnd && !transactions.length && !warnings.length && !relevant.length && !notes.length && !skills.length && !rewrite;
+    return { roll, combat, contest, contestEnd, acts, transactions, warnings, relevant, notes, skills, rewrite, nothing };
 }
 
 //
@@ -376,8 +455,19 @@ function sanitizePlan(parsed) {
 // Info — so the router knows who and where the scene is before judging
 // anything in the user message.
 async function buildSystemContent(playerAction) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     let content = SYSTEM_PROMPT;
+    // Contest rounds take the uncommanded allies' acts from here (the router
+    // already sees the player's action and the party sheets) instead of a
+    // separate ally call. The Legacy pipeline keeps its own ALLY AI.
+    if (s.feature_combat && s.feature_ally_ai && !s.combat_legacy) content += `\n\n${ACT_RULES}`;
+    if (s.feature_combat) {
+        const kinds = enabledContestKinds(getContestRulesets()).filter(k => k !== "clash");
+        if (kinds.length) content += `\n\n${contestRules(kinds)}`;
+    }
+    // Scenario brief: stable, so it sits before the per-turn deep context.
+    const brief = scenarioBriefBlock();
+    if (brief) content += `\n\n${brief}`;
     if (s.deep_context) {
         const deep = await buildDeepContext(String(playerAction || ""));
         if (deep) content += `\n\n<deep_context>\n${deep}\n</deep_context>`;
@@ -404,7 +494,7 @@ async function buildSystemContent(playerAction) {
 // Runs the pre-pass router for a player action. Returns a sanitized plan, or
 // null when disabled/failed (caller falls back to keyword triggers).
 export async function runPrePass(playerAction) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.pre_pass) {
         console.info(`[GM DIAG] runPrePass skipped: enabled=${!!s.enabled} pre_pass=${!!s.pre_pass}`);
         return null;

@@ -3,6 +3,7 @@
 // inline entry editors; edits write straight into the entry objects.
 
 import { GM_SCHEMA, CHARACTER_CONTAINERS, CONTAINER_TYPES, defaultEntry } from "../core/schemas.js";
+import { containerEnabled } from "../core/features.js";
 import { iconBtn } from "./characterView.js";
 
 //
@@ -42,15 +43,23 @@ export function entryInputs(type, entry, onDelete, onChange = () => {}) {
             }
             onChange();
         });
-        row.append(input);
+        // Checkboxes carry a short caption: a trait has two of them, and two
+        // bare boxes side by side can't be told apart.
+        row.append(field.type === "checkbox"
+            ? $("<label>").addClass("gm_sheet_check").attr("title", field.label).append(input, $("<span>").text(field.short || field.label))
+            : input);
     }
     const del = iconBtn("fa-solid fa-trash");
     del.on("click", onDelete);
     row.append(del);
     box.append(row);
+    // Types without a description field (text details) end at the row.
+    if (!GM_SCHEMA[type].fields.some(f => f.key === "description")) return box;
     const desc = $("<input>").attr("type", "text")
         .addClass("gm_input gm_wizard_sheet_desc")
-        .attr("placeholder", "Description — what this tracks / why it matters")
+        .attr("placeholder", type === "trait"
+            ? "Explanation — what this detail tracks (sent to the GM; injected only if ticked)"
+            : "Description — what this tracks / why it matters")
         .val(entry.description ?? "");
     desc.on("input", () => {
         entry.description = String(desc.val() ?? "");
@@ -64,10 +73,11 @@ export function entryInputs(type, entry, onDelete, onChange = () => {}) {
 
 // Expanded sheet: every container with inline schema-driven entry editors,
 // so the user can see and tweak exactly what was proposed. onAdd/onDelete
-// re-render the host view; onChange fires on field edits.
-export function sheetEditor(char, { onAdd = () => {}, onDelete = () => {}, onChange = () => {} } = {}) {
+// re-render the host view; onChange fires on field edits. `containers`
+// limits the sections (default: every container this chat tracks).
+export function sheetEditor(char, { onAdd = () => {}, onDelete = () => {}, onChange = () => {}, containers = null } = {}) {
     const wrap = $("<div>").addClass("gm_wizard_sheet");
-    for (const container of CHARACTER_CONTAINERS) {
+    for (const container of containers || CHARACTER_CONTAINERS.filter(c => containerEnabled(c))) {
         const type = CONTAINER_TYPES[container];
         const def = GM_SCHEMA[type];
         if (!Array.isArray(char[container])) char[container] = [];

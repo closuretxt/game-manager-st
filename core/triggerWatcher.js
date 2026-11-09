@@ -31,16 +31,22 @@
 
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
-import { logDebug } from "./debug.js";
+import { gmSettings } from "./features.js";
+import { logDebug, gmNotify } from "./debug.js";
 import { stateManager } from "./stateManager.js";
 import { rollDice, requeueRollResult } from "./diceRoller.js";
 import { runCombatTurn, requeueCombatRound } from "./combatEngine.js";
+import { runContestTurn, replayContestRound, contestRuleset, activeContestKind, endContest } from "./contest/contest.js";
+import { takeQuickActions, applyQuickActions, continueContestPlan, plannedContestKind } from "./contest/quick.js";
+import { forceQuickPlan, markQuickRound } from "../inject/quickBattle.js";
+import { routerCold, routerWakeReason, noteColdTurn, setRouterHeat } from "../inject/routerHeat.js";
 import { runTransaction } from "./transactions.js";
 import { runPrePass, planFromRaw } from "./prePass.js";
 import { restoreSnapshot } from "./snapshots.js";
 import { attachRollToMessage } from "../ui/diceBubble.js";
 import { attachCombatToMessage } from "../ui/combatBubble.js";
-import { queueLowOnce, queueLowNote, queueRewrite, queueSkillUse, replayHigh, stashHigh, resetInjectionRecord } from "./injection.js";
+import { queueHigh, queueLowOnce, queueLowNote, queueRewrite, queueSkillUse, replayHigh, stashHigh, resetInjectionRecord, discardPending } from "./injection.js";
+import { escAttr } from "./toolParser.js";
 import { attachRewriteToMessage } from "../ui/rewriteTag.js";
 import { statusBubble } from "../ui/statusBubble.js";
 
@@ -140,7 +146,7 @@ function planFromTriggers(hits) {
 // predates the persistence or the store failed) does the router re-judge the
 // ORIGINAL player action. Returns { plan, action, reused } or null.
 async function recoverSwipePlan(targetMsgId) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     const st = getContext();
     const userMsgId = targetMsgId - 1; // the action the AI reply answers to
     const prev = st.chat?.[userMsgId];
@@ -162,11 +168,25 @@ async function recoverSwipePlan(targetMsgId) {
     // re-attach the chips and re-queue the round; a swipe never re-runs the
     // opposed resolution (no ally/enemy/clash API calls).
     let combatReplayed = false;
-    if (s.feature_combat && Array.isArray(prev.gm_combat?.groups) && prev.gm_combat.groups.length) {
+    if (s.feature_combat && prev.gm_contest?.story) {
+        // Contest round: its deltas are already in the state the swipe
+        // restored (the AI baseline postdates the commit) — replay only.
+        console.info(`[GM DIAG] recoverSwipePlan: replaying stored contest round ${prev.gm_contest.round}`);
+        replayContestRound(prev.gm_contest, userMsgId);
+        combatReplayed = true;
+    } else if (s.feature_combat && Array.isArray(prev.gm_combat?.groups) && prev.gm_combat.groups.length) {
         console.info(`[GM DIAG] recoverSwipePlan: replaying stored combat round (${prev.gm_combat.groups.length} group(s))`);
         attachCombatToMessage(userMsgId, prev.gm_combat.groups, prev.gm_combat.winners);
         requeueCombatRound(prev.gm_combat);
         combatReplayed = true;
+    }
+
+    // Same transactions as the first generation: already paid (the swipe
+    // restored a post-payment state) — re-queue the reports, never re-spend.
+    let txReplayed = false;
+    if (s.feature_transactions && Array.isArray(prev.gm_tx) && prev.gm_tx.length) {
+        for (const line of prev.gm_tx) queueHigh(String(line));
+        txReplayed = true;
     }
 
     // Fast path: reuse the persisted pre-pass judgment — zero API calls.
@@ -177,8 +197,13 @@ async function recoverSwipePlan(targetMsgId) {
         if (!plan || plan.nothing) return { plan: null, action, reused: true };
         if (rollReplayed) plan.roll = null; // the outcome already exists — never re-roll
         if (combatReplayed) plan.combat = null; // the round already exists — never re-resolve
+        if (txReplayed) plan.transactions = []; // already paid — never re-spend
         return { plan, action, reused: true };
     }
+
+    // A cold router skipped this action when it was sent; a swipe doesn't
+    // pay for the call it never made.
+    if (routerCold()) return { plan: null, action, reused: true };
 
     // Nothing persisted for this action — the only case that pays for a call.
     console.info(`[GM DIAG] recoverSwipePlan: no persisted pre-pass for message ${targetMsgId} — re-judging original action`);
@@ -187,13 +212,14 @@ async function recoverSwipePlan(targetMsgId) {
     if (!plan || plan.nothing) return { plan: null, action, reused: false };
     if (rollReplayed) plan.roll = null; // the outcome already exists — never re-roll
     if (combatReplayed) plan.combat = null; // the round already exists — never re-resolve
+    if (txReplayed) plan.transactions = []; // already paid — never re-spend
     return { plan, action, reused: false };
 }
 
 // Called from the awaited GENERATION_AFTER_COMMANDS handler before prompt
 // assembly. `type` is the generation type ("normal", "swipe", ...).
 export async function handlePreTurn(type = "normal") {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled) return;
     // Fresh per-turn injection record: whatever the macros consume during
     // THIS prompt assembly is what the post-pass tracker will see.
@@ -202,6 +228,9 @@ export async function handlePreTurn(type = "normal") {
         console.info("[GM DIAG] handlePreTurn skipped: already running");
         return;
     }
+    // Every queue entry is produced inside this handler, so anything still
+    // pending belongs to an earlier generation whose macros never drained it.
+    discardPending();
 
     const st = getContext();
     const chat = st.chat || [];
@@ -243,7 +272,13 @@ export async function handlePreTurn(type = "normal") {
         // after the reply lands, when restoring would wipe the NEW tracker
         // pass instead of the old one). "continue" is excluded: it extends
         // the existing reply and never re-runs the tracker.
-        if (type === "swipe" || type === "regenerate") {
+        // Never when the last message is the USER's (a regenerate with no
+        // reply yet): its baseline predates this turn's committed contest
+        // round / transactions, and restoring it would undo them while
+        // their reports replay.
+        if ((type === "swipe" || type === "regenerate") && playerMsg?.is_user) {
+            console.info(`[GM DIAG] handlePreTurn: last message is the user's — no rollback for ${type}`);
+        } else if (type === "swipe" || type === "regenerate") {
             if (restoreSnapshot(snapshotId)) {
                 console.info(`[GM DIAG] handlePreTurn: rolled back state for message ${snapshotId} before swipe/regenerate`);
             } else {
@@ -266,12 +301,51 @@ export async function handlePreTurn(type = "normal") {
     // Falls back to legacy keyword detection when disabled or on failure.
     let plan = null;
     if (action) {
-        // Live feedback: the story generation waits for the pre-pass, so the
-        // screen would otherwise look frozen.
-        statusBubble.show(s.pre_pass ? "Judging action..." : "Checking action...");
-        plan = await runPrePass(action);
-        console.info(`[GM DIAG] pre-pass returned: ${plan ? `roll=${!!plan.roll} tx=${plan.transactions.length} warn=${plan.warnings.length} relevant=${plan.relevant.length} notes=${plan.notes.length} skills=${plan.skills.length} rewrite=${!!plan.rewrite} nothing=${plan.nothing}` : "NULL (fell back to keywords)"}`);
-        if (!plan) plan = planFromTriggers(detectTriggers(action));
+        const activeKind = s.feature_combat ? activeContestKind() : null;
+        // Router heat (inject/routerHeat.js): a cold router skips the call
+        // unless this action wakes it. A running race/challenge still gets
+        // judged — only the router can end it (<contest_end/>).
+        let cold = isPlayerAction && routerCold() && !(activeKind && activeKind !== "clash");
+        if (cold) {
+            const wake = routerWakeReason(action, detectTriggers(action));
+            if (wake) {
+                setRouterHeat(true);
+                cold = false;
+                gmNotify(`Router woke up: ${wake}.`, "info");
+                console.info(`[GM DIAG] router woke: ${wake}`);
+            }
+        }
+        if (cold) {
+            noteColdTurn();
+            plan = planFromTriggers([]);
+            console.info("[GM DIAG] router cold — pre-pass skipped");
+        } else {
+            // Live feedback: the story generation waits for the pre-pass, so the
+            // screen would otherwise look frozen.
+            statusBubble.show(s.pre_pass ? "Judging action..." : "Checking action...");
+            plan = await runPrePass(action);
+            console.info(`[GM DIAG] pre-pass returned: ${plan ? `roll=${!!plan.roll} tx=${plan.transactions.length} warn=${plan.warnings.length} relevant=${plan.relevant.length} notes=${plan.notes.length} skills=${plan.skills.length} rewrite=${!!plan.rewrite} nothing=${plan.nothing}` : "NULL (fell back to keywords)"}`);
+            if (!plan) plan = planFromTriggers(detectTriggers(action));
+        }
+        // Hotbar quick actions (core/contest/quick.js): a pending intent
+        // means the player chose a contest action, so the round runs even
+        // when the router judged none. Consumed by this message either way.
+        const quick = takeQuickActions();
+        if (quick.length && activeKind && (activeKind !== "clash" || (stateManager.getData().enemies || []).length)) {
+            plan = applyQuickActions(plan, quick, activeKind);
+            console.info(`[GM DIAG] quick actions: ${quick.length} pending intent(s) — contest round forced`);
+        }
+        // Races, scored contests and challenges: <contest_end/> closes the
+        // running one; otherwise every message continues it by default.
+        if (activeKind && activeKind !== "clash" && plan?.contestEnd) {
+            endContest();
+            console.info(`[GM DIAG] pre-pass ended the running ${activeKind} contest`);
+        } else if (activeKind) {
+            plan = continueContestPlan(plan, activeKind);
+        }
+        // Quick battle on: a fresh message is a fight round even when the
+        // router judged none (inject/quickBattle.js).
+        if (isPlayerAction) plan = forceQuickPlan(plan, s.feature_combat ? plannedContestKind(plan) : null);
     }
     // Swipes/regenerates never re-run the pre-pass while the stash holds the
     // original turn's results (the previous generation's macro already
@@ -315,14 +389,28 @@ export async function handlePreTurn(type = "normal") {
             // assistant message: a re-judged swipe roll must look identical
             // to the original turn's roll placement.
             const actionMsgId = isPlayerAction ? targetMsgId : Math.max(0, targetMsgId - 1);
-            // Combat Mode — the pre-pass judged the action ENGAGES tracked
-            // enemies: the opposed resolution (ally AI + enemy AI + clash +
-            // dice) replaces the plain dice path entirely. Requires the
-            // enemies feature and at least one tracked enemy.
+            // Combat — the pre-pass judged the action ENGAGES tracked enemies:
+            // a contest round (opposition + oracle + seeded dice, effects
+            // committed before the story runs) replaces the plain dice path
+            // entirely. Requires at least one tracked enemy. Legacy runs the
+            // pre-rework pipeline (the tracker reads damage from the story).
+            let contestRan = false;
+            const contestKind = s.feature_combat ? plannedContestKind(plan) : null;
             if (s.feature_combat && plan.combat?.engaged && (stateManager.getData().enemies || []).length) {
-                logDebug("pre-turn: combat planned — running opposed resolution");
                 statusBubble.close(true); // the combat bubble takes over visually
-                await runCombatTurn(action, plan, actionMsgId);
+                if (contestRuleset("clash").legacy) {
+                    logDebug("pre-turn: combat planned — legacy opposed resolution");
+                    await runCombatTurn(action, plan, actionMsgId);
+                } else {
+                    logDebug("pre-turn: combat planned — contest round");
+                    contestRan = await runContestTurn(action, plan, actionMsgId);
+                }
+            } else if (contestKind) {
+                // Race / scored contest / challenge: same RESOLVE -> COMMIT ->
+                // NARRATE round, with rivals (or the situation) as the other side.
+                statusBubble.close(true);
+                logDebug(`pre-turn: ${contestKind} contest round`);
+                contestRan = await runContestTurn(action, plan, actionMsgId, contestKind);
             } else if (s.feature_dice && plan.roll?.needed) {
                 // Dice — the pre-pass decided IF, the roller decides HOW.
                 logDebug(`pre-turn: roll planned "${plan.roll.title}"`);
@@ -331,16 +419,21 @@ export async function handlePreTurn(type = "normal") {
                 // the user's message (gm_prepass) — no payload passing needed.
                 await rollDice(action, actionMsgId, { title: plan.roll.title });
             }
+            // Quick battle: the interceptor swaps the story call for the
+            // round's cards (fresh sends only).
+            if (contestRan && isPlayerAction) markQuickRound(actionMsgId);
 
             // Transactions — plan entries carry a pre-judged delta when the
             // router provided one; otherwise the specialist judges the amount.
-            // Snapshot keyed to the upcoming AI message so delete/swipe
-            // rollback finds it.
+            // Baseline keyed to the USER message (like contest rounds): a
+            // swipe restores the AI reply's baseline, which postdates the
+            // payment, and replays the report — so the spend survives the
+            // swipe; deleting the user message refunds it.
             if (s.feature_transactions && plan.transactions.length) {
                 for (const tx of plan.transactions) {
                     logDebug(`pre-turn: transaction planned for "${tx.entry.name}"`);
                     statusBubble.update(`Checking ${tx.entry.name}...`);
-                    await runTransaction(tx.entry, action, snapshotId, tx);
+                    await runTransaction(tx.entry, action, actionMsgId, tx);
                 }
             }
 
@@ -363,20 +456,20 @@ export async function handlePreTurn(type = "normal") {
                     if (rel.entry) {
                         if (rel.entry.always_inject || transacted.has(rel.entry.id)) continue;
                         // source="readout" marks these as snapshot mirrors, never payments.
-                        queueLowOnce(`<resource name="${rel.entry.name}" value="${rel.entry.qty}" source="readout"/>`);
+                        queueLowOnce(`<resource name="${escAttr(rel.entry.name)}" value="${escAttr(rel.entry.qty)}" source="readout"/>`);
                     } else if (rel.skill) {
                         // Skill cooldown state (turns 0 = ready) — relevance-gated
                         // by the pre-pass so the story engine never hallucinates a use.
                         if (rel.cooldown > 0) {
                             logDebug(`pre-turn: skill cooldown queued "${rel.character}.${rel.name}" (${rel.cooldown} left)`);
-                            queueLowOnce(`<skill_cooldown character="${rel.character}" skill="${rel.name}" turns="${rel.cooldown}" source="readout"/>`);
+                            queueLowOnce(`<skill_cooldown character="${escAttr(rel.character)}" skill="${escAttr(rel.name)}" turns="${rel.cooldown}" source="readout"/>`);
                         } else {
                             logDebug(`pre-turn: skill ready queued "${rel.character}.${rel.name}"`);
-                            queueLowOnce(`<skill_ready character="${rel.character}" skill="${rel.name}" source="readout"/>`);
+                            queueLowOnce(`<skill_ready character="${escAttr(rel.character)}" skill="${escAttr(rel.name)}" source="readout"/>`);
                         }
                     } else {
                         logDebug(`pre-turn: character stat queued "${rel.character}.${rel.name}" = ${rel.value}`);
-                        queueLowOnce(`<character_stat character="${rel.character}" name="${rel.name}" value="${rel.value}" source="readout"/>`);
+                        queueLowOnce(`<character_stat character="${escAttr(rel.character)}" name="${escAttr(rel.name)}" value="${escAttr(rel.value)}" source="readout"/>`);
                     }
                 }
             }
@@ -408,7 +501,9 @@ export async function handlePreTurn(type = "normal") {
             // fits the action (ally-AI-style autonomy, outside combat).
             // High-priority so the story engine narrates the use; the cooldown
             // itself is still applied by the post-pass <use_skills> report.
-            if (s.feature_skill_suggest && plan.skills?.length) {
+            // Never on a contest turn: the round's effects already decided
+            // (and paid for) every skill use in it.
+            if (s.feature_skill_suggest && plan.skills?.length && !contestRan) {
                 for (const sk of plan.skills) {
                     logDebug(`pre-turn: skill suggested "${sk.char}" -> "${sk.name}"`);
                     queueSkillUse(sk.char, sk.name, sk.cost);

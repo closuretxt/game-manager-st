@@ -10,8 +10,13 @@ import { saveSettingsDebounced } from "../../../../../script.js";
 import { extensionName, CHARACTER_STATES } from "../core/constants.js";
 import { gmNotify, logDebug } from "../core/debug.js";
 import { stateManager } from "../core/stateManager.js";
+import { roundCardsEl } from "./roundCard.js";
 import { progression } from "../core/progression.js";
 import { CHARACTER_CONTAINERS } from "../core/schemas.js";
+import { gmSettings, tabEnabled } from "../core/features.js";
+import { openChatModeDialog } from "./chatModeDialog.js";
+import { openCardTemplateDialog } from "./cardTemplateDialog.js";
+import { hasTemplate } from "../core/cardTemplates.js";
 import { resolveResourceMax } from "../core/resourceScaler.js";
 import { generateCharacterProposal } from "../core/characterGenerator.js";
 import { skillTree } from "../core/skillTree.js";
@@ -21,29 +26,46 @@ import { manualRun } from "../inject/postTurn.js";
 import { getCharacterAvatar, clearAvatarCache, uploadCharacterAvatar, deleteCharacterAvatar, resolveAvatar, extractDominantColor } from "../util/avatars.js";
 import { fadeOutRemove } from "../util/fx.js";
 import { settingsUI } from "./settingsUI.js";
-import { characterView, clearEditorState } from "./characterView.js";
+import { characterView, clearEditorState, injectPin } from "./characterView.js";
+import { getScenario, setScenarioBrief } from "../core/scenarioBrief.js";
 import { customTab } from "./customTab.js";
 import { resourceManager } from "./resourceManager.js";
 import { setupWizard } from "./setupWizard.js";
 import { characterCreator } from "./characterCreator.js";
 import { iconBtn } from "./characterView.js";
 import { popoverMenu } from "./popoverMenu.js";
+import { renderBondSection, openBondsDialog, bondsVisible } from "./bondsView.js";
+import { renderTimeTab } from "./timeTab.js";
+import { chronoHasData } from "../core/chrono.js";
+import { contestHud, endContest } from "../core/contest/contest.js";
+import { CONTEST_PRESETS } from "../core/contest/registry.js";
 
+// `toggle` = the per-chat tab toggle (core/features.js) that hides the tab.
+// `hasData` = the tab is hidden outside edit mode while it has nothing to show.
 const TABS = [
     { id: "party", label: "Party", icon: "fa-solid fa-users" },
-    { id: "enemies", label: "Enemies", icon: "fa-solid fa-skull" },
-    { id: "shared", label: "Resource Manager", icon: "fa-solid fa-coins" },
-    { id: "custom", label: "Custom", icon: "fa-solid fa-seedling" },
+    { id: "enemies", label: "Enemies", icon: "fa-solid fa-skull", feature: "feature_enemies", hasData: d => (d.enemies || []).length > 0 },
+    { id: "time", label: "Time", icon: "fa-solid fa-clock", feature: "feature_chrono", hasData: d => chronoHasData(d) },
+    { id: "shared", label: "Resource Manager", icon: "fa-solid fa-coins", toggle: "tab_shared" },
+    { id: "custom", label: "Custom", icon: "fa-solid fa-seedling", toggle: "tab_custom", hasData: d => (d.custom || []).length > 0 },
 ];
 
 // Sub-tabs inside a character sheet (they can hold a lot of entries).
 const CHAR_TABS = [
     { id: "stats", label: "Basic Stats", icon: "fa-solid fa-heart-pulse" },
-    { id: "inventory", label: "Inventory", icon: "fa-solid fa-box-open" },
-    { id: "skills", label: "Skills", icon: "fa-solid fa-bolt" },
-    { id: "passives", label: "Passives", icon: "fa-solid fa-shield-halved" },
-    { id: "statuses", label: "Statuses", icon: "fa-solid fa-face-dizzy" },
+    { id: "inventory", label: "Inventory", icon: "fa-solid fa-box-open", toggle: "tab_inventory" },
+    { id: "skills", label: "Skills", icon: "fa-solid fa-bolt", toggle: "tab_skills" },
+    { id: "passives", label: "Passives", icon: "fa-solid fa-shield-halved", toggle: "tab_passives" },
+    { id: "statuses", label: "Statuses", icon: "fa-solid fa-face-dizzy", toggle: "tab_statuses" },
 ];
+
+const tabVisible = tab => !tab.toggle || tabEnabled(tab.toggle);
+// Top-level tabs also vanish when their feature is off, or when they are empty
+// outside edit mode (edit mode keeps them so things can be added).
+const topTabShown = (tab, edit) => tabVisible(tab)
+    && (!tab.feature || !!gmSettings()[tab.feature])
+    && (!tab.hasData || edit || tab.hasData(stateManager.getData()));
+const visibleCharTabs = () => CHAR_TABS.filter(tabVisible);
 
 class MainPanel {
     constructor() {
@@ -88,6 +110,7 @@ class MainPanel {
         $("#gm_btn_close").on("click", () => this.close());
         $("#gm_btn_edit").on("click", () => this.toggleEditMode());
         $("#gm_btn_power").on("click", () => this.toggleEnabled());
+        $("#gm_btn_mode").on("click", () => openChatModeDialog());
         $("#gm_btn_rerun").on("click", async () => {
             gmNotify("Running agent pass...", "info");
             const applied = await manualRun();
@@ -308,13 +331,12 @@ class MainPanel {
     // ---------- rendering ----------
     render() {
         if (!this.root) return;
-        // Enemies tab only exists when the feature is on AND there is something
-        // to show (active enemies, or edit mode to add/archive them).
-        const s = extension_settings[extensionName];
-        const enemyCount = (stateManager.getData().enemies || []).length;
-        if (this.activeTab === "enemies" && !(s.feature_enemies && (enemyCount || this.editMode))) {
-            this.activeTab = "party";
-        }
+        // A hidden tab (feature off, chat toggle, or empty outside edit mode)
+        // falls back to the home tab.
+        if (!topTabShown(TABS.find(t => t.id === this.activeTab) || TABS[0], this.editMode)) this.activeTab = "party";
+        const charTabs = visibleCharTabs();
+        if (!charTabs.some(t => t.id === this.activeCharTab) && this.activeCharTab !== "skilltree") this.activeCharTab = "stats";
+        if (!charTabs.some(t => t.id === this.activeEnemyTab)) this.activeEnemyTab = "stats";
         this._refreshEditButton();
         this._refreshPowerButton();
         this._renderWarnings();
@@ -356,11 +378,9 @@ class MainPanel {
         // .empty() collapses the scroll width, which resets scrollLeft to 0.
         const prevScroll = bar[0] ? bar[0].scrollLeft : 0;
         bar.empty();
-        const s = extension_settings[extensionName];
-        const enemyCount = (stateManager.getData().enemies || []).length;
         for (const tab of TABS) {
-            // Enemies tab hidden entirely when unused — no trace in the UI.
-            if (tab.id === "enemies" && !(s.feature_enemies && (enemyCount || this.editMode))) continue;
+            // Unused tabs leave no trace in the UI.
+            if (!topTabShown(tab, this.editMode)) continue;
             const btn = $("<div>")
                 .addClass("gm_tab")
                 .toggleClass("active", tab.id === this.activeTab)
@@ -396,6 +416,9 @@ class MainPanel {
                 break;
             case "custom":
                 customTab.render(content, edit);
+                break;
+            case "time":
+                renderTimeTab(content, edit);
                 break;
             case "enemies": {
                 const enemy = this.selectedEnemyId ? stateManager.getEnemy(this.selectedEnemyId) : null;
@@ -476,7 +499,7 @@ class MainPanel {
     }
 
     _renderPartyList(content, edit) {
-        const s = extension_settings[extensionName];
+        const s = gmSettings();
         const wrap = $("<div>").addClass("gm_list");
         const header = $("<div>").addClass("gm_section_header").append(
             $("<b>").text("Party"),
@@ -510,11 +533,31 @@ class MainPanel {
             });
             header.append(addBtn);
 
+            header.append(this._briefButton(true));
+
+            // Standard card — the chat's shared stat block (live structure sync).
+            const cardBtn = $("<div>").addClass("menu_button gm_add_btn")
+                .attr("title", hasTemplate(stateManager.getData())
+                    ? "Standard card (set) — the fields every linked character carries"
+                    : "Standard card (none) — define the fields every character shares")
+                .append($("<i>").addClass("fa-solid fa-id-card"), $("<span>").text(" Card"));
+            cardBtn.on("click", () => openCardTemplateDialog());
+            header.append(cardBtn);
+
+            // Bonds — the chat's relationship bars (NPC feelings toward the player).
+            if (bondsVisible()) {
+                const bondsBtn = $("<div>").addClass("menu_button gm_add_btn")
+                    .attr("title", "Bonds — the bars, stages and options that track where NPCs stand with the player")
+                    .append($("<i>").addClass("fa-solid fa-heart-circle-check"), $("<span>").text(" Bonds"));
+                bondsBtn.on("click", () => openBondsDialog());
+                header.append(bondsBtn);
+            }
+
             // Party cap — max full sheets the Setup Wizard proposes; extra
             // allies go to the roster. Lives here (edit mode only) instead of
             // the settings drawer.
             const capWrap = $("<div>").addClass("gm_cap_wrap")
-                .attr("title", "Max full character sheets the Setup Wizard proposes; extra allies go to the roster");
+                .attr("title", "Party size: max full sheets the Setup Wizard proposes (extra allies go to the roster), and the limit roster rotation fills up to");
             capWrap.append($("<span>").text("Cap"));
             const capInput = $("<input>")
                 .addClass("gm_input gm_cap_input")
@@ -526,15 +569,19 @@ class MainPanel {
                 saveSettingsDebounced();
             });
             capWrap.append(capInput);
-            header.append(capWrap);
 
             // Progression config — per-scenario EXP curve + skill points.
+            // Appended before the cap: the cap's margin-left:auto pins it to
+            // the row's right edge and would drag any later button with it.
             if (s.feature_progression) {
                 const progBtn = $("<div>").addClass("menu_button gm_add_btn").append(
                     $("<i>").addClass("fa-solid fa-arrow-trend-up"), $("<span>").text(" Progression"));
                 progBtn.on("click", () => this._openProgressionConfig());
                 header.append(progBtn);
             }
+            header.append(capWrap);
+        } else if (String(getScenario().text || "").trim()) {
+            header.append(this._briefButton(false));
         }
 
         const list = $("<div>").addClass("gm_entry_list");
@@ -591,6 +638,8 @@ class MainPanel {
                 }
             }
             top.append(chips);
+            if (Number.isFinite(c.bannerY)) row.css("--gm-row-pos-y", `${c.bannerY}%`);
+            if (edit) top.append(this._bannerCropHandle(c, row));
             row.append(top);
             row.on("click", () => {
                 this.selectedCharacterId = c.id;
@@ -608,6 +657,94 @@ class MainPanel {
         this._renderRoster(content, edit);
     }
 
+    // Edit-mode grip that pans the row banner's crop vertically. Pointer
+    // events cover mouse and touch; the value only persists on release so a
+    // drag doesn't re-render the panel on every move. Double-click resets.
+    _bannerCropHandle(c, row) {
+        const DEFAULT_Y = 15;
+        const handle = $("<div>").addClass("gm_banner_crop_handle")
+            .attr("title", "Drag up/down to move the picture crop. Double-click to reset.")
+            .append($("<i>").addClass("fa-solid fa-arrows-up-down"));
+        let startY = 0, startPos = 0, pos = null;
+        handle.on("click", (e) => e.stopPropagation());
+        handle.on("dblclick", (e) => {
+            e.stopPropagation();
+            stateManager.setCharacterBannerY(c.id, null);
+        });
+        handle.on("pointerdown", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            startY = e.clientY;
+            startPos = Number.isFinite(c.bannerY) ? c.bannerY : DEFAULT_Y;
+            pos = startPos;
+            handle[0].setPointerCapture(e.pointerId);
+            row.addClass("gm_banner_cropping");
+        });
+        handle.on("pointermove", (e) => {
+            if (pos == null) return;
+            // Dragging down reveals more of the top of the picture.
+            pos = Math.max(0, Math.min(100, startPos - (e.clientY - startY) * 0.5));
+            row.css("--gm-row-pos-y", `${pos}%`);
+        });
+        const end = () => {
+            if (pos == null) return;
+            const final = pos;
+            pos = null;
+            row.removeClass("gm_banner_cropping");
+            if (Math.round(final) !== Math.round(startPos)) stateManager.setCharacterBannerY(c.id, final);
+        };
+        handle.on("pointerup pointercancel", end);
+        return handle;
+    }
+
+    _briefButton(edit) {
+        const sc = getScenario();
+        const btn = $("<div>").addClass("menu_button gm_add_btn")
+            .attr("title", String(sc.text || "").trim() ? "Scenario brief (set)" : "Scenario brief (empty — the Setup Wizard fills it)")
+            .append($("<i>").addClass("fa-solid fa-scroll"), $("<span>").text(" Brief"));
+        if (sc.inject) btn.append(injectPin());
+        btn.on("click", () => this._openScenarioBrief(edit));
+        return btn;
+    }
+
+    // ---------- Scenario brief modal: the explanation every LLM call reads ----------
+    // Editable in edit mode; read-only otherwise (button only shows when set).
+    _openScenarioBrief(edit) {
+        const sc = getScenario();
+        const overlay = $("<div>").addClass("gm_modal_overlay");
+        const dialog = $("<div>").addClass("gm_modal");
+        const close = () => fadeOutRemove(overlay);
+
+        const area = $("<textarea>").addClass("gm_modal_textarea gm_brief_area")
+            .attr("placeholder", "Premise, tone, how the world works, what the stakes are. Leave empty and the Setup Wizard writes one.")
+            .prop("readonly", !edit)
+            .val(String(sc.text || ""));
+        const injectBox = $("<input>").attr("type", "checkbox").prop("checked", !!sc.inject).prop("disabled", !edit);
+
+        dialog.append(
+            $("<b>").text("Scenario Brief"),
+            $("<div>").addClass("gm_modal_hint").text("Read by every Game Manager generation: Setup Wizard, character and skill generators, pre-pass, dice, combat and post-pass."),
+            area,
+            $("<label>").addClass("checkbox_label").append(injectBox, $("<span>").text("Also inject into the story prompt ({{gamemaster-low-priority}})")),
+        );
+        const actions = $("<div>").addClass("gm_modal_actions");
+        if (edit) {
+            actions.append(
+                $("<div>").addClass("menu_button").text("Cancel").on("click", close),
+                $("<div>").addClass("menu_button gm_modal_save").text("Save").on("click", () => {
+                    setScenarioBrief({ text: String(area.val() || ""), inject: injectBox.prop("checked") });
+                    gmNotify("Scenario brief saved.", "success");
+                    close();
+                }),
+            );
+        } else {
+            actions.append($("<div>").addClass("menu_button").text("Close").on("click", close));
+        }
+        dialog.append(actions);
+        overlay.append(dialog).appendTo("body");
+        overlay.on("mousedown", e => { if (e.target === overlay[0]) close(); });
+    }
+
     // ---------- Roster: lightweight allies (collapsed chips, never injected) ----------
     _renderRoster(content, edit) {
         const roster = stateManager.getData().roster || [];
@@ -619,7 +756,9 @@ class MainPanel {
 
         const chips = $("<div>").addClass("gm_roster_chips");
         for (const ally of roster) {
-            const chip = $("<div>").addClass("gm_roster_chip").attr("title", ally.note || ally.name);
+            const hint = [ally.note || ally.name];
+            if (ally.rotated) hint.push("Benched by roster rotation — comes back when the tracker sees them rejoin the scene.");
+            const chip = $("<div>").addClass("gm_roster_chip").attr("title", hint.join("\n"));
             chip.append($("<span>").text(ally.name));
             if (edit) {
                 const promote = iconBtn("fa-solid fa-user-plus")
@@ -664,7 +803,83 @@ class MainPanel {
         return parts.join(", ") || "No details yet";
     }
 
+    // ---------- Enemies tab: contest HUD (core/contest/hud.js) ----------
+    // While a contest is active it leads the tab: round + rules, turn order,
+    // condition bars, mutator meters, the round log and the End button.
+    // Numbers are fine here: the HUD is the player's screen, never a prompt.
+    _renderContestHud(content) {
+        if (!gmSettings().feature_combat) return;
+        const hud = contestHud();
+        if (!hud || hud.legacy) return;
+        const box = $("<div>").addClass("gm_contest_hud");
+        const label = `${CONTEST_PRESETS[hud.kind]?.[hud.preset]?.label || hud.preset}${hud.custom ? " (custom)" : ""}`;
+        const fight = hud.kind === "clash";
+        const end = $("<div>").addClass("menu_button").attr("title", fight ? "End the contest (the enemies stay in the scene)" : "End the contest")
+            .append($("<i>").addClass("fa-solid fa-flag-checkered"), $("<span>").text(" End"));
+        end.on("click", () => {
+            if (window.confirm(fight ? "End this contest? The enemies stay in the scene." : "End this contest?")) endContest();
+        });
+        const icon = { clash: "fa-hand-fist", race: "fa-flag-checkered", scores: "fa-trophy", challenge: "fa-mountain" }[hud.kind] || "fa-hand-fist";
+        box.append($("<div>").addClass("gm_contest_head").append(
+            $("<i>").addClass(`fa-solid ${icon}`),
+            $("<b>").text(`${hud.shape?.label || "Contest"} — round ${hud.round}`),
+            $("<span>").addClass("gm_section_hint").text(label),
+            end,
+        ));
+
+        if (hud.order.length) {
+            const order = $("<div>").addClass("gm_contest_order")
+                .attr("title", "Rolled once when the fight started; highest acts first every round.")
+                .append($("<span>").addClass("gm_section_hint").text("Who acts first"));
+            hud.order.forEach((o, i) => {
+                if (i) order.append($("<span>").addClass("gm_rc_arrow").text("→"));
+                order.append($("<span>").addClass("gm_party_chip").text(o.name));
+            });
+            box.append(order);
+        }
+
+        const bars = $("<div>").addClass("gm_contest_bars");
+        for (const f of hud.fighters) {
+            const cls = f.side === "enemy" ? "gm_contest_enemy" : "gm_contest_party";
+            const name = $("<span>").addClass(cls).text(f.name).toggleClass("gm_contest_out", !!f.out);
+            const bar = $("<div>").addClass(`gm_contest_bar ${cls}`);
+            bar.append($("<div>").addClass("gm_contest_bar_fill").css("width", `${Math.round((f.ratio ?? 1) * 100)}%`));
+            // Shapes with their own rows (race places, scores, clocks) bring
+            // their text; fights show the stakes numbers.
+            const num = f.text ? f.text : f.out ? f.out : f.value !== null ? `${f.value}/${f.max}` : "—";
+            bars.append(name, bar, $("<span>").addClass("gm_contest_num").text(num));
+        }
+        if (hud.fighters.length) box.append(bars);
+
+        if (hud.meters.length) {
+            const meters = $("<div>").addClass("gm_contest_order");
+            for (const mt of hud.meters) meters.append($("<span>").addClass("gm_party_chip").attr("title", mt.hint || mt.label).text(`${mt.label} ${mt.text}`));
+            box.append(meters);
+        }
+
+        // Newest round first, the older ones collapsed.
+        [...hud.log].reverse().forEach((entry, i) => {
+            const round = $("<details>").addClass("gm_contest_log_round").prop("open", i === 0);
+            round.append($("<summary>").text(`Round ${entry.round}`));
+            if (entry.cards?.groups?.length) {
+                round.append(roundCardsEl(entry.cards));
+                box.append(round);
+                return;
+            }
+            for (const r of entry.rows || []) {
+                round.append($("<div>").addClass("gm_contest_log_row").append(
+                    $("<b>").text(r.title),
+                    $("<span>").addClass("gm_contest_num").text(r.tier),
+                    $("<div>").addClass("gm_section_hint").text(r.outcome),
+                ));
+            }
+            box.append(round);
+        });
+        content.append(box);
+    }
+
     _renderEnemyList(content, edit) {
+        this._renderContestHud(content);
         const enemies = stateManager.getEnemies();
         const wrap = $("<div>").addClass("gm_list");
         const header = $("<div>").addClass("gm_section_header").append(
@@ -915,6 +1130,11 @@ class MainPanel {
                 if (!name || name.trim() === char.name) return;
                 stateManager.renameCharacter(char.id, name.trim());
             } },
+            { icon: "fa-solid fa-masks-theater", label: "Also known as...", action: () => {
+                const text = window.prompt(`Other names the story uses for ${char.name} (comma-separated):`, (char.aliases || []).join(", "));
+                if (text === null) return;
+                stateManager.setAliases(char.id, text);
+            } },
             { icon: "fa-solid fa-arrows-rotate", label: "Refine...", action: () => this._openRefine(char, kind) },
         ];
         popoverMenu(anchor, items);
@@ -987,7 +1207,7 @@ class MainPanel {
         content.append(backRow);
 
         const bar = $("<div>").addClass("gm_tab_bar gm_char_tab_bar");
-        for (const tab of CHAR_TABS) {
+        for (const tab of visibleCharTabs()) {
             // Enemies never grow skill trees (they never spend points).
             if (tab.id === "skilltree") continue;
             const btn = $("<div>")
@@ -1042,6 +1262,9 @@ class MainPanel {
         if (edit) avatar.addClass("gm_avatar_editable").append(this._avatarEditButtons(char));
         header.append(avatar);
         header.append($("<b>").addClass("gm_sheet_name").text(char.name));
+        if (char.aliases?.length) {
+            header.append($("<span>").addClass("gm_sheet_aka").attr("title", "Also known as").text(`aka ${char.aliases.join(", ")}`));
+        }
         if (progression.isEnabled()) header.append(this._progBadges(char));
         content.append(header);
 
@@ -1078,7 +1301,7 @@ class MainPanel {
                 $("<i>").addClass("fa-solid fa-hammer"), $("<span>").text(" Auto Build"));
             buildBtn.on("click", async () => {
                 buildBtn.addClass("disabled gm_busy").find("span").text(" Building...");
-                const proposal = await generateCharacterProposal({ name: char.name, details: char.buildNote || "" });
+                const proposal = await generateCharacterProposal({ name: char.name, details: char.buildNote || "", useCard: !!char.template_link });
                 if (!proposal) {
                     gmNotify("Character generation failed — check the connection profile.", "error");
                     buildBtn.removeClass("disabled gm_busy").find("span").text(" Auto Build");
@@ -1110,6 +1333,15 @@ class MainPanel {
             // Spacer pushes the sheet actions right, away from "back".
             backRow.append($("<div>").addClass("gm_wizard_spacer"));
 
+            // Roster rotation pin: pinned characters never leave the party.
+            if (gmSettings().feature_roster_rotation) {
+                const pin = $("<div>").addClass("gm_back_btn").toggleClass("gm_pin_on", !!char.pinned)
+                    .attr("title", char.pinned ? "Pinned — roster rotation never benches them. Click to unpin." : "Pin — keep in the party during roster rotation")
+                    .append($("<i>").addClass("fa-solid fa-thumbtack"), $("<span>").text(char.pinned ? " Pinned" : " Pin"));
+                pin.on("click", () => stateManager.setPinned(char.id, !char.pinned));
+                backRow.append(pin);
+            }
+
             // Move To — one button, two destinations picked from a popover:
             // defection to the enemy side, or demotion to the roster (keeps
             // the full sheet so a later promotion inherits the last state).
@@ -1137,10 +1369,17 @@ class MainPanel {
                 $("<i>").addClass("fa-solid fa-wand-magic-sparkles"), $("<span>").text(" Preset"));
             preset.on("click", e => {
                 e.stopPropagation();
-                popoverMenu(preset, [
+                const items = [
                     { icon: "fa-solid fa-floppy-disk", label: "Save As...", action: () => settingsUI.savePresetFor(char, { newName: true }) },
                     { icon: "fa-solid fa-file-import", label: "Load Current", action: () => settingsUI.applyTemplateToCharacter(char) },
-                ]);
+                ];
+                // Standard card link: linking adds the card's missing fields.
+                if (hasTemplate(stateManager.getData())) {
+                    items.push(char.template_link
+                        ? { icon: "fa-solid fa-link-slash", label: "Stop following the card", action: () => stateManager.setTemplateLink(char.id, false) }
+                        : { icon: "fa-solid fa-id-card", label: "Follow the standard card", action: () => stateManager.setTemplateLink(char.id, true) });
+                }
+                popoverMenu(preset, items);
             });
             backRow.append(preset);
 
@@ -1160,7 +1399,7 @@ class MainPanel {
         if (this.activeCharTab === "skilltree") this.activeCharTab = "skills";
 
         const bar = $("<div>").addClass("gm_tab_bar gm_char_tab_bar");
-        for (const tab of CHAR_TABS) {
+        for (const tab of visibleCharTabs()) {
             const btn = $("<div>")
                 .addClass("gm_tab")
                 .toggleClass("active", tab.id === this.activeCharTab)
@@ -1202,7 +1441,11 @@ class MainPanel {
                 break;
             case "stats":
             default:
+                // Divider lines between the categories (style.css).
+                body.addClass("gm_stats_body");
                 characterView.renderStats(body, char, edit);
+                // Bond: how this character feels about the player.
+                renderBondSection(body, char, edit);
                 break;
         }
         content.append(body);

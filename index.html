@@ -14,6 +14,8 @@
             <div id="gm_btn_rerun" class="gm_window_btn" style="display:none;" title="Rerun agent pass"><i class="fa-solid fa-rotate-right"></i></div>
         </div>
         <div id="gm_window_actions">
+            <!-- Per-chat mode + feature/tab toggles (ui/chatModeDialog.js). -->
+            <div id="gm_btn_mode" class="gm_window_btn" title="Chat mode — features and tabs for this chat"><i class="fa-solid fa-sliders"></i></div>
             <!-- Master on/off switch (mirrors the Enabled checkbox in settings). -->
             <div id="gm_btn_power" class="gm_window_btn" title="Extension on/off"><i class="fa-solid fa-power-off"></i></div>
             <div id="gm_btn_edit" class="gm_window_btn" title="Edit mode"><i class="fa-solid fa-pen"></i></div>
@@ -54,10 +56,6 @@
                 <input id="gm_setting_bubble_btn" type="checkbox" />
                 <span>Bubble button (Mobile)</span>
             </label>
-            <label class="checkbox_label" for="gm_setting_hotbar" title="Action hotbar above the chat input bar: Skills/Items pills open per-character drawers with entry details and one-click insertion into your action.">
-                <input id="gm_setting_hotbar" type="checkbox" />
-                <span>Action Hotbar</span>
-            </label>
 
             <hr class="sysHR" />
 
@@ -88,6 +86,10 @@
                         <label class="checkbox_label" for="gm_setting_pre_pass" title="An LLM judges every action (rolls, transactions, warnings) instead of keyword matching">
                             <input id="gm_setting_pre_pass" type="checkbox" />
                             <span>Pre-pass router</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_router_heat" title="Lets the router sleep through calm scenes: a fire/snowflake button on the input bar, and the GM can put it to sleep or wake it. Off = the router judges every action (no button)">
+                            <input id="gm_setting_router_heat" type="checkbox" />
+                            <span>Router heat (sleep when calm)</span>
                         </label>
                         <label class="checkbox_label" for="gm_setting_feat_wizard" title="One-button LLM setup of party, roster and resources from a scenario description">
                             <input id="gm_setting_feat_wizard" type="checkbox" />
@@ -135,6 +137,12 @@
                     <div class="inline-drawer-icon fa-solid fa-circle-chevron-down"></div>
                 </div>
                 <div class="inline-drawer-content" style="display:none;">
+                    <div class="gm_field gm_field_inline gm_mode_row">
+                        <label for="gm_setting_default_mode" title="Mode every chat starts with until you pick one for it in the window (sliders button). 'Custom' uses the toggles below.">Default mode</label>
+                        <select id="gm_setting_default_mode" class="text_pole"></select>
+                    </div>
+                    <small class="gm_feat_hint">Global defaults. Each chat picks its own mode and toggles from the window's <i class="fa-solid fa-sliders"></i> button.</small>
+                    <div class="gm_settings_subhead">Game features</div>
                     <div class="gm_settings_grid">
                         <label class="checkbox_label" for="gm_setting_feat_warnings" title="AI notes on imminent needs (e.g. food running out) — panel strip + low-priority injection">
                             <input id="gm_setting_feat_warnings" type="checkbox" />
@@ -147,10 +155,6 @@
                         <label class="checkbox_label" for="gm_setting_feat_transactions" title="Fair-use checks when spending shared resources (money, food...)">
                             <input id="gm_setting_feat_transactions" type="checkbox" />
                             <span>Transactions</span>
-                        </label>
-                        <label class="checkbox_label" for="gm_setting_feat_injection" title="Inject state via {{gamemaster-low-priority}} / {{gamemaster-high-priority}}">
-                            <input id="gm_setting_feat_injection" type="checkbox" />
-                            <span>Injection</span>
                         </label>
                         <label class="checkbox_label" for="gm_setting_feat_enemies" title="Context-based enemies: AI-tracked sheets, archived when irrelevant, restored on return. Hidden entirely when unused.">
                             <input id="gm_setting_feat_enemies" type="checkbox" />
@@ -180,11 +184,61 @@
                             <input id="gm_setting_feat_ally_ai" type="checkbox" />
                             <span>Ally AI</span>
                         </label>
+                        <label class="checkbox_label" for="gm_setting_feat_death" title="Permadeath: the post-pass is directed to be realistic about lethal damage and may kill characters via <deaths>. Dead characters stop acting and can only be revived manually (edit mode).">
+                            <input id="gm_setting_feat_death" type="checkbox" />
+                            <span>Permadeath</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_feat_roster_rotation" title="Roster rotation: the post-pass tracker moves party characters who are no longer in the scene with your character to the roster (full sheet kept) and brings benched characters with a sheet back when they rejoin, up to the party cap. Pinned characters and your persona's character never leave.">
+                            <input id="gm_setting_feat_roster_rotation" type="checkbox" />
+                            <span>Roster rotation</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_feat_wi_ordering" title="WI character ordering: while a character is in the party, their World Info entry (title or key = their name, first/last name or alias) gets +100 insertion order and always fires, so other characters' entries can't push it down an outlet or out of the budget. Global and character lorebooks only (chat and persona books untouched). Lasts one generation: your lorebook is never edited.">
+                            <input id="gm_setting_feat_wi_ordering" type="checkbox" />
+                            <span>WI character ordering</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_feat_bonds" title="Bonds: where each NPC stands with the player — a stage (Stranger … Best friend, Crush, Wary, Hostile) and the open threads between them. The chat's bars (Trust, Affection...) move only through threads the post-pass reports and gate each stage. On by default in the Romance and Slice of life modes.">
+                            <input id="gm_setting_feat_bonds" type="checkbox" />
+                            <span>Bonds</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_feat_chrono" title="Time: the post-pass keeps a world clock (set once, then only elapsed time), the player's daily schedule (optionally the whole party's) and the plans made in the story (a dinner on Sunday, a meeting at dawn). The clock goes in the high-priority macro, the day's schedule and the next 7 days of plans in the low-priority one.">
+                            <input id="gm_setting_feat_chrono" type="checkbox" />
+                            <span>Time (clock, schedules, plans)</span>
+                        </label>
+                    </div>
+                    <div class="gm_settings_subhead" title="A hidden tab is not tracked: the AI no longer sees or changes that part of the sheets for this chat (the data is kept).">Tabs</div>
+                    <div class="gm_settings_grid">
+                        <label class="checkbox_label" for="gm_setting_tab_inventory"><input id="gm_setting_tab_inventory" type="checkbox" /><span>Inventory</span></label>
+                        <label class="checkbox_label" for="gm_setting_tab_skills"><input id="gm_setting_tab_skills" type="checkbox" /><span>Skills</span></label>
+                        <label class="checkbox_label" for="gm_setting_tab_passives"><input id="gm_setting_tab_passives" type="checkbox" /><span>Passives</span></label>
+                        <label class="checkbox_label" for="gm_setting_tab_statuses"><input id="gm_setting_tab_statuses" type="checkbox" /><span>Statuses</span></label>
+                        <label class="checkbox_label" for="gm_setting_tab_shared"><input id="gm_setting_tab_shared" type="checkbox" /><span>Resource Manager</span></label>
+                        <label class="checkbox_label" for="gm_setting_tab_custom"><input id="gm_setting_tab_custom" type="checkbox" /><span>Custom</span></label>
+                    </div>
+                    <div class="gm_settings_subhead" title="These apply to every chat.">Engine (all chats)</div>
+                    <div class="gm_settings_grid">
+                        <label class="checkbox_label" for="gm_setting_feat_injection" title="Inject state via {{gamemaster-low-priority}} / {{gamemaster-high-priority}}">
+                            <input id="gm_setting_feat_injection" type="checkbox" />
+                            <span>Injection</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_cache_first" title="Cache-first: {{gamemaster-low-priority}} only carries persistent state (warnings, always-inject entries, brief) so the prompt prefix stays cached. Per-turn readouts and enemy state move into {{gamemaster-high-priority}} — place that macro too.">
+                            <input id="gm_setting_cache_first" type="checkbox" />
+                            <span>Cache-first injection</span>
+                        </label>
                         <label class="checkbox_label" for="gm_setting_rich_clash" title="Rich clash UI: face-off titles with a VS pill, party/enemy role chips and a VS badge between opposing sides in the combat bubble. Off = simple layout.">
                             <input id="gm_setting_rich_clash" type="checkbox" />
                             <span>Rich Clash UI</span>
                         </label>
-                        <label class="checkbox_label" for="gm_setting_deterministic_clashes" title="NOT RECOMMENDED: the clash resolver commits sheet-derived damage expressions, resource costs and status effects into the tier outcome lines aiming to help the post-pass agent. This is overkill and may actually make things worse.">
+                        <label class="checkbox_label" for="gm_setting_combat_legacy" title="Runs the old combat pipeline (ally AI + enemy AI + clash resolver) where the tracker reads damage from the narration. Off = combat rounds commit their effects (damage, costs, knockouts) before the story is written, so the narration always matches the round.">
+                            <input id="gm_setting_combat_legacy" type="checkbox" />
+                            <span>Legacy combat</span>
+                        </label>
+                    </div>
+                    <div class="gm_field gm_field_inline gm_mode_row">
+                        <label for="gm_setting_contest_preset" title="How combat rounds are rolled when Legacy combat is off. Universal: the oracle sets each group's odds, one weighted pick. Heroic: d20 + modifier vs DC (the oracle reads the sheets for the numbers), initiative rolled once, escalation (+1 to party rolls per round), crit/fumble statuses and a momentum meter that buys a reroll. Gritty: dice pools, a harm ladder instead of numbers, advantage and enemy morale. Story-first: only the party rolls (2d6 bands), no opposition call, side clocks. Tactical: tempo timeline, step dice, range bands, combo chains and weakness breaks. Duelist: Strike/Feint/Guard stances, step dice, harm ladder, momentum and exploding dice.">Combat rules</label>
+                        <select id="gm_setting_contest_preset" class="text_pole"></select>
+                    </div>
+                    <div class="gm_settings_grid">
+                        <label class="checkbox_label" for="gm_setting_deterministic_clashes" title="Legacy combat only. NOT RECOMMENDED: the clash resolver commits sheet-derived damage expressions, resource costs and status effects into the tier outcome lines aiming to help the post-pass agent. This is overkill and may actually make things worse.">
                             <input id="gm_setting_deterministic_clashes" type="checkbox" />
                             <span>Deterministic Clashes</span>
                         </label>
@@ -195,10 +249,6 @@
                         <label class="checkbox_label" for="gm_setting_value_guidelines" title="Inject the shared NUMERIC VALUE GUIDELINES into the engine prompts (tracker, combat engines, pre-pass): arithmetic values (15-9+2) and true-RNG dice (1d20, 8/1d2 chance triggers). Off = engines keep their own instructions; parsing still works.">
                             <input id="gm_setting_value_guidelines" type="checkbox" />
                             <span>Advanced Calculations</span>
-                        </label>
-                        <label class="checkbox_label" for="gm_setting_feat_death" title="Permadeath: the post-pass is directed to be realistic about lethal damage and may kill characters via <deaths>. Dead characters stop acting and can only be revived manually (edit mode).">
-                            <input id="gm_setting_feat_death" type="checkbox" />
-                            <span>Permadeath</span>
                         </label>
                     </div>
                 </div>
@@ -218,6 +268,18 @@
                         <label class="checkbox_label" for="gm_setting_debug_mode">
                             <input id="gm_setting_debug_mode" type="checkbox" />
                             <span>Debug logging</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_hotbar" title="Action hotbar above the chat input bar: Skills/Items pills open per-character drawers with entry details and one-click insertion into your action.">
+                            <input id="gm_setting_hotbar" type="checkbox" />
+                            <span>Action Hotbar</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_quick_button" title="The bolt button on the input bar that toggles quick battle (fight rounds without a story reply). Hiding it also leaves quick battle as it is in each chat.">
+                            <input id="gm_setting_quick_button" type="checkbox" />
+                            <span>Quick battle button</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_router_button" title="The fire/snowflake button on the input bar for router heat. Hidden, the GM still puts the router to sleep and wakes it.">
+                            <input id="gm_setting_router_button" type="checkbox" />
+                            <span>Router heat button</span>
                         </label>
                     </div>
                     <div class="gm_field gm_field_inline">
@@ -239,9 +301,9 @@
                             <input id="gm_setting_notify" type="checkbox" />
                             <span>Notifications</span>
                         </label>
-                        <label class="checkbox_label" for="gm_setting_notify_stats" title="Notify when a resource or attribute changes (HP -12, STR +1...)">
+                        <label class="checkbox_label" for="gm_setting_notify_stats" title="Notify when a resource or attribute changes (HP -12, STR +1...) or a free-text detail / custom entry is rewritten (Clothing: old → new)">
                             <input id="gm_setting_notify_stats" type="checkbox" />
-                            <span>Stats & resources</span>
+                            <span>Stats, resources & details</span>
                         </label>
                         <label class="checkbox_label" for="gm_setting_notify_items" title="Notify when items are gained or lost">
                             <input id="gm_setting_notify_items" type="checkbox" />
@@ -266,6 +328,18 @@
                         <label class="checkbox_label" for="gm_setting_notify_enemies" title="Also notify for enemy sheets (HP changes, skill use...). Off by default to avoid combat spam.">
                             <input id="gm_setting_notify_enemies" type="checkbox" />
                             <span>Include enemies</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_notify_bonds" title="Notify on bond changes: threads opened, updated, resolved or settled, and stage moves">
+                            <input id="gm_setting_notify_bonds" type="checkbox" />
+                            <span>Bonds</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_notify_chrono" title="Notify on time events: a new day, time skips of an hour or more, plans added, moved, kept, missed or cancelled">
+                            <input id="gm_setting_notify_chrono" type="checkbox" />
+                            <span>Time</span>
+                        </label>
+                        <label class="checkbox_label" for="gm_setting_notify_attach" title="Also log the post-pass notifications under the AI message that caused them (a collapsible line, kept per swipe and saved with the chat)">
+                            <input id="gm_setting_notify_attach" type="checkbox" />
+                            <span>Attach to message</span>
                         </label>
                     </div>
                 </div>

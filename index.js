@@ -20,6 +20,11 @@ import { notifications } from "./ui/notifications.js";
 import { initMacros } from "./inject/macro.js";
 import { initPreTurn } from "./inject/preTurn.js";
 import { initPostTurn } from "./inject/postTurn.js";
+import { initBondLines } from "./inject/bondLine.js";
+import { initInterceptor } from "./inject/interceptor.js";
+import { initQuickBattle } from "./inject/quickBattle.js";
+import { initRouterHeat } from "./inject/routerHeat.js";
+import { initWiOrdering } from "./inject/wiOrdering.js";
 // Connection profiles
 import { swapProfile } from "./util/profileSwapper.js";
 export { swapProfile };
@@ -52,6 +57,11 @@ jQuery(async () => {
         initMacros();
         initPreTurn();
         initPostTurn();
+        initBondLines();
+        initInterceptor();
+        initQuickBattle();
+        initRouterHeat();
+        initWiOrdering();
         initAttachmentRestore();
 
         logDebug("Game Manager initialized.", extension_settings[extensionName]);

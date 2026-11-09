@@ -17,6 +17,7 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { substituteParams } from "../../../../../script.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager, playerLabel, charLabel } from "./stateManager.js";
 import { parseAttrs, escAttr, decodeEntities } from "./toolParser.js";
@@ -24,6 +25,7 @@ import { sheetXml as renderSheet } from "./sheetXml.js";
 import { valueGuidelines } from "./valueGuidelines.js";
 import { resolveDiceProfile, sendRequestViaProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 
 import { recentMessages, sceneContextBlock } from "../util/chatStore.js";
 
@@ -203,7 +205,7 @@ function sanitizeGroups(groups) {
 // groups, or null when disabled/failed — the caller then falls back to
 // independent single-sided rolls.
 export async function resolveClashes({ playerAction = "", partyActions = [], enemyActions = [], onStream = null } = {}) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.feature_combat) return null;
     if (!partyActions.length && !enemyActions.length) return null;
 
@@ -218,6 +220,8 @@ export async function resolveClashes({ playerAction = "", partyActions = [], ene
         if (s.deterministic_clashes) {
             systemContent += `\n\n${DETERMINISTIC_GUIDELINES}`;
         }
+        const brief = scenarioBriefBlock();
+        if (brief) systemContent += `\n\n${brief}`;
         if (s.deep_context_engines) {
             const deep = await buildDeepContext(String(playerAction || ""));
             if (deep) systemContent += `\n\n<deep_context>\n${deep}\n</deep_context>`;

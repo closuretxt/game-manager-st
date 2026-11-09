@@ -11,6 +11,7 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { substituteParams } from "../../../../../script.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager, playerLabel, charLabel } from "./stateManager.js";
 import { parseAttrs, escAttr, decodeEntities } from "./toolParser.js";
@@ -19,6 +20,7 @@ import { valueGuidelines } from "./valueGuidelines.js";
 import { getPreviousPrePassRaw } from "./prePass.js";
 import { resolveCombatProfile, sendRequestViaProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 
 import { recentMessages, sceneContextBlock } from "../util/chatStore.js";
 
@@ -162,7 +164,7 @@ export function parseEnemyActions(text) {
 // round, or null when disabled/failed — only null makes the caller degrade to
 // generic per-enemy attacks.
 export async function runEnemyAI({ maxActions = 6, playerAction = null } = {}) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.feature_combat) return null;
 
     const d = stateManager.getData();
@@ -172,6 +174,8 @@ export async function runEnemyAI({ maxActions = 6, playerAction = null } = {}) {
         const st = getContext();
         const profileId = resolveCombatProfile(st, s.combat_profile, s.premaster_profile, s.connection_profile);
         let systemContent = systemPrompt(playerAction);
+        const brief = scenarioBriefBlock();
+        if (brief) systemContent += `\n\n${brief}`;
         if (s.deep_context_engines) {
             const deep = await buildDeepContext("");
             if (deep) systemContent += `\n\n<deep_context>\n${deep}\n</deep_context>`;

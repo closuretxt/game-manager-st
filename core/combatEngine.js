@@ -17,6 +17,7 @@
 
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager } from "./stateManager.js";
 import { weightedRoll } from "./diceRoller.js";
@@ -155,7 +156,7 @@ function buildClashLines(groups, winners) {
 }
 
 function queueCombatRoundLines(lines) {
-    queueHigh(`<combat_round note="This turn's actions were already resolved by dice; narrate these outcomes as ground truth, never re-roll or re-resolve them.">\n${lines.join("\n")}\n</combat_round>`);
+    queueHigh(`<combat_round>\nThis turn's actions were already resolved by dice; narrate these outcomes, never re-resolve them.\n${lines.join("\n")}\n</combat_round>`);
 }
 
 // Queues the resolved round for the story LLM (high-priority, one-shot).
@@ -180,7 +181,7 @@ export function requeueCombatRound(stored) {
 // from the pre-pass: { engaged: true, speed }. Returns true if a round was
 // resolved.
 export async function runCombatTurn(action, plan, mesId) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.feature_combat) return false;
 
     const d = stateManager.getData();

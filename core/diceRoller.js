@@ -15,6 +15,7 @@
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { substituteParams } from "../../../../../script.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager, playerLabel, charLabel } from "./stateManager.js";
 import { captureSnapshot } from "./snapshots.js";
@@ -26,6 +27,7 @@ import { sheetXml as renderSheet } from "./sheetXml.js";
 import { valueGuidelines } from "./valueGuidelines.js";
 import { sendRequestViaProfile, resolveDiceProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 import { diceBubble, attachRollToMessage } from "../ui/diceBubble.js";
 import { playRoll, playTierResult } from "./soundFx.js";
 
@@ -162,7 +164,8 @@ export function weightedRoll(tiers) {
 function queueRollResult(title, tier) {
     // Swipe-recovered tiers are read from the persisted gm_roll record and may
     // predate agent-output entity decoding — normalize before injecting.
-    queueHigh(`<roll title="${decodeEntities(title)}" tier="${tier.name}">${decodeEntities(tier.outcome)}</roll>`);
+    // Decode first (old records may hold entities), then escape once.
+    queueHigh(`<roll title="${escAttr(decodeEntities(title))}" tier="${escAttr(tier.name)}">${escAttr(decodeEntities(tier.outcome))}</roll>`);
 }
 
 // Re-queues an ALREADY RESOLVED roll result (swipe recovery) — the outcome
@@ -176,7 +179,7 @@ export function requeueRollResult(title, tier) {
 // needed, so a needsRoll=false reply from the dice LLM is overridden (the
 // dice LLM still provides the tiers). Returns true if a roll was made.
 export async function rollDice(playerAction, mesId, { title = null } = {}) {
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     if (!s.enabled || !s.feature_dice) return false;
 
     // When the pre-pass already decided a roll is needed, surface its title
@@ -191,6 +194,8 @@ export async function rollDice(playerAction, mesId, { title = null } = {}) {
         // system message, after the dice engine instructions — the roller must
         // know who and where the scene is to build fitting outcome tiers.
         let systemContent = SYSTEM_PROMPT;
+        const brief = scenarioBriefBlock();
+        if (brief) systemContent += `\n\n${brief}`;
         if (s.deep_context_engines) {
             const deep = await buildDeepContext(String(playerAction || ""));
             if (deep) systemContent += `\n\n<deep_context>\n${deep}\n</deep_context>`;

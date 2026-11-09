@@ -11,6 +11,7 @@
 
 import { extension_settings, getContext } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
+import { gmSettings } from "./features.js";
 import { logDebug } from "./debug.js";
 import { stateManager } from "./stateManager.js";
 import { progression } from "./progression.js";
@@ -19,13 +20,14 @@ import { skillGuidelines } from "./skillGuidelines.js";
 import { skillXml, passiveXml } from "./sheetXml.js";
 import { sendRequestViaProfile, resolveWizardProfile } from "../util/connectionService.js";
 import { buildDeepContext } from "../util/loreContext.js";
+import { scenarioBriefBlock } from "./scenarioBrief.js";
 
 // Tiers generated per LLM call (passives make long segments work fine).
 const SEGMENT_TIERS = 6;
 const NODE_TYPES = ["active", "passive", "stat", "upgrade"];
 
 function settings() {
-    return extension_settings[extensionName];
+    return gmSettings();
 }
 
 function escAttr(v) {
@@ -120,6 +122,8 @@ export const skillTree = {
 
         const userParts = [];
         const s = settings();
+        const brief = scenarioBriefBlock();
+        if (brief) userParts.push(brief);
         if (s.deep_context) {
             const deep = await buildDeepContext(String(userWish || ""));
             if (deep) userParts.push("<deep_context>", deep, "</deep_context>");

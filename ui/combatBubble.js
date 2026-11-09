@@ -13,6 +13,7 @@
 import { extension_settings } from "../../../../extensions.js";
 import { extensionName } from "../core/constants.js";
 import { appendResultChip, rollAttachment } from "./diceBubble.js";
+import { roundCardsEl, roundEffectsEl, roundTagsEl } from "./roundCard.js";
 import { onMessageRendered, registerAttachmentRestorer } from "../util/messageDom.js";
 
 const DICE_FACES = ["fa-dice-one", "fa-dice-two", "fa-dice-three", "fa-dice-four", "fa-dice-five", "fa-dice-six"];
@@ -161,7 +162,9 @@ class CombatBubble {
         if (!this.el || !Array.isArray(groups)) return;
         for (let i = 0; i < groups.length; i++) {
             const g = groups[i];
-            const sig = `${g.title}|${g.tiers.length}`;
+            // Chances are part of the signature: d20 groups recompute their
+            // display odds as more tiers stream in.
+            const sig = `${g.title}|${g.tiers.map(t => Math.round(Number(t.chance) || 0)).join(",")}`;
             let entry = this._groupEls[i];
             if (!entry) {
                 const card = $("<div>").addClass("gm_combat_group");
@@ -183,8 +186,16 @@ class CombatBubble {
             // rebuilding rows would flicker and stale the slot-machine sweep.
             this.stopGroupRoll(i);
             for (const tier of g.tiers) {
-                if (entry.tierEls.has(tier.name)) continue;
                 const pct = Math.max(0, Math.min(100, Math.round(Number(tier.chance) || 0)));
+                const known = entry.tierEls.get(tier.name);
+                if (known) {
+                    if (known.pct !== pct) {
+                        known.pct = pct;
+                        known.bar.css("width", pct + "%");
+                        known.row.find(".gm_dice_tier_chance").text(`${pct}%`);
+                    }
+                    continue;
+                }
                 const row = $("<div>").addClass("gm_dice_tier gm_tier_in");
                 const bar = $("<div>").addClass("gm_dice_tier_bar").css("width", "0%");
                 row.append(
@@ -200,20 +211,52 @@ class CombatBubble {
         this._position();
     }
 
+    // Round-level notes (initiative order...) as one line above the groups.
+    setNotes(notes) {
+        if (!this.el) return;
+        this.el.find(".gm_combat_notes").remove();
+        if (!Array.isArray(notes) || !notes.length) return;
+        this.groupsEl.before($("<div>").addClass("gm_combat_notes").text(notes.join(" · ")));
+        this._position();
+    }
+
+    // The group's roll line under its tiers: the dice module's icon + a
+    // number spinning through the die's faces while it rolls.
+    _rollLine(entry, icon) {
+        if (!entry.rollLine) {
+            entry.rollIcon = $("<i>").addClass("fa-solid gm_combat_roll_icon");
+            entry.rollFace = $("<span>").addClass("gm_combat_roll_face");
+            entry.rollText = $("<span>").addClass("gm_combat_roll_text");
+            entry.rollLine = $("<div>").addClass("gm_combat_roll").append(entry.rollIcon, entry.rollFace, entry.rollText);
+            entry.fxEl = $("<div>").addClass("gm_combat_fx");
+            entry.card.append(entry.rollLine, entry.fxEl);
+        }
+        entry.rollIcon.attr("class", `fa-solid gm_combat_roll_icon ${icon || "fa-dice"}`);
+        return entry.rollLine;
+    }
+
     // Slot-machine phase for one group: a highlight sweeps the tier rows
-    // until resolveGroup lands on the winner.
-    startGroupRoll(index) {
+    // until resolveGroup lands on the winner. `die.sides` (20 for d20) also
+    // spins a face number on the roll line.
+    startGroupRoll(index, die = null) {
         const entry = this._groupEls[index];
         if (!entry || !entry.tierEls.size) return;
         this.stopGroupRoll(index);
         // First spin: swap the assessment fist for cycling dice faces.
         if (!this._faceTimer) this._startDiceCycle();
+        const sides = Math.trunc(Number(die?.sides) || 0);
+        if (sides > 1) {
+            this._rollLine(entry, die.icon);
+            entry.rollLine.addClass("gm_combat_roll_spinning");
+            entry.rollText.text("");
+        }
         const names = [...entry.tierEls.keys()];
         let i = 0;
         const timer = setInterval(() => {
             for (const [name, info] of entry.tierEls) {
                 info.row.toggleClass("gm_dice_tier_rolling", name === names[i % names.length]);
             }
+            if (sides > 1) entry.rollFace.text(String(1 + Math.floor(Math.random() * sides)));
             i++;
         }, 130);
         this._rollTimers.set(index, timer);
@@ -231,7 +274,12 @@ class CombatBubble {
     }
 
     // Stops the sweep and highlights the winning tier of one group with a pop.
+    // winner: { name, face?, detail?, effects?, icon?, card? } — detail is the
+    // dice module's roll ("d20 14 +5 = 19 vs DC 15"), effects the committed
+    // numbers ("Goblin A Health -9"). With a round card (ledger.roundCards)
+    // the roll reads in words and the effects are grouped per character.
     resolveGroup(index, winner) {
+        if (winner?.card) return this._resolveCard(index, winner);
         this.stopGroupRoll(index);
         const entry = this._groupEls[index];
         if (!entry) return;
@@ -240,8 +288,82 @@ class CombatBubble {
             info.row.toggleClass("gm_dice_tier_win", isWinner);
             if (isWinner) info.bar.addClass("gm_dice_tier_bar_win");
         }
+        if (winner.detail || entry.rollLine) {
+            this._rollLine(entry, winner.icon);
+            entry.rollLine.removeClass("gm_combat_roll_spinning");
+            entry.rollFace.text(Number.isFinite(winner.face) ? String(winner.face) : "").toggle(Number.isFinite(winner.face));
+            entry.rollText.text(winner.detail || "");
+            entry.fxEl.empty();
+            for (const fx of winner.effects || []) entry.fxEl.append($("<span>").addClass("gm_combat_fx_chip").text(fx));
+        }
         entry.card.addClass("gm_combat_group_resolved");
         this._position();
+    }
+
+    _resolveCard(index, { name, face, icon, card }) {
+        this.stopGroupRoll(index);
+        const entry = this._groupEls[index];
+        if (!entry) return;
+        for (const [tier, info] of entry.tierEls) {
+            const isWinner = tier === name;
+            info.row.toggleClass("gm_dice_tier_win", isWinner);
+            if (isWinner) info.bar.addClass("gm_dice_tier_bar_win");
+        }
+        this._rollLine(entry, icon);
+        entry.rollLine.removeClass("gm_combat_roll_spinning");
+        entry.rollFace.text(Number.isFinite(face) ? String(face) : "").toggle(Number.isFinite(face));
+        const words = card.roll ? card.roll[0].toUpperCase() + card.roll.slice(1) : card.math || "";
+        entry.rollText.text(words).attr("title", card.math && card.roll ? `Dice math: ${card.math}` : "");
+        entry.fxEl.empty();
+        if (card.story) entry.fxEl.append($("<div>").addClass("gm_rc_story").text(card.story));
+        if ((card.effects || []).length) entry.fxEl.append(roundEffectsEl(card.effects));
+        if ((card.tags || []).length) entry.fxEl.append(roundTagsEl(card.tags));
+        // Only the tier that happened stays: the odds did their job.
+        entry.card.addClass("gm_combat_group_resolved gm_combat_group_carded");
+        this._position();
+    }
+
+    // "Ask me" (core/contest/engine.js roll.asks): a question with one button
+    // per choice under the cards. Resolves to the picked choice id, or to
+    // q.auto when the time runs out (the story is waiting on this round).
+    ask(q, timeoutMs = 20000) {
+        return new Promise(resolve => {
+            if (!this.el || !q?.choices?.length) return resolve(q?.auto);
+            const box = $("<div>").addClass("gm_ask");
+            const timer = $("<div>").addClass("gm_ask_timer");
+            const choices = $("<div>").addClass("gm_ask_choices");
+            let done = false;
+            const finish = (id) => {
+                if (done) return;
+                done = true;
+                clearTimeout(t);
+                box.remove();
+                this._position();
+                resolve(id);
+            };
+            for (const c of q.choices) {
+                const btn = $("<div>").addClass("menu_button gm_ask_choice").toggleClass("gm_ask_auto", c.id === q.auto);
+                btn.append($("<span>").text(c.label));
+                if (c.hint) btn.append($("<small>").text(c.hint));
+                btn.on("click", () => finish(c.id));
+                choices.append(btn);
+            }
+            const auto = q.choices.find(c => c.id === q.auto);
+            box.append(
+                $("<div>").addClass("gm_ask_text").text(q.text || "Your choice:"),
+                choices,
+                timer,
+                $("<div>").addClass("gm_ask_hint").text(`No answer in ${Math.round(timeoutMs / 1000)} s picks "${auto?.label || "the default"}".`),
+            );
+            this.groupsEl.append(box);
+            this._position();
+            box[0].scrollIntoView({ block: "nearest" });
+            // Bar drains over the timeout.
+            requestAnimationFrame(() => timer.css({ transition: `width ${timeoutMs}ms linear`, width: "0%" }));
+            const t = setTimeout(() => finish(q.auto), timeoutMs);
+            // A closed bubble (chat switch, error) answers with the default.
+            this._askCancel = () => finish(q.auto);
+        });
     }
 
     // Pipeline finished — stop the dice cycle, swap the icon for a check and
@@ -260,6 +382,11 @@ class CombatBubble {
     }
 
     close(instant = false) {
+        if (this._askCancel) {
+            const cancel = this._askCancel;
+            this._askCancel = null;
+            cancel();
+        }
         clearTimeout(this._closeTimer);
         this._closeTimer = null;
         clearInterval(this._faceTimer);
@@ -324,12 +451,49 @@ export function attachCombatToMessage(mesId, groups, winners) {
     });
 }
 
+// Contest rounds (core/contest/contest.js): the round's cards in resolution
+// order, with the committed numbers — the results message is where numbers
+// live; the story LLM never sees them. `cards` = ledger.roundCards(); `rows`
+// (ledger.chipRows) = the old one-chip-per-group form, for rounds stored
+// before the cards existed.
+export function attachContestToMessage(mesId, rows, cards = null, icon = "") {
+    if (!rollAttachment()) return;
+    onMessageRendered(mesId, (mesEl) => {
+        if (mesEl.querySelector(".gm_roll_file")) return; // already rendered
+        if (cards?.groups?.length) return appendRoundCards(mesEl, cards, icon);
+        for (const r of rows || []) {
+            if (!r?.title) continue;
+            appendResultChip(mesEl, { icon: r.icon || "fa-hand-fist", title: r.title, tier: r.tier, outcome: r.outcome });
+        }
+    });
+}
+
+// DOM-only, like the chips: the message text is never touched.
+function appendRoundCards(mesEl, cards, icon) {
+    const box = $("<div>").addClass("gm_roll_file gm_round_file").append(roundCardsEl(cards, { icon }));
+    const wrap = mesEl.querySelector(".mes_file_wrapper");
+    if (wrap) $(wrap).append(box);
+    else $(mesEl.querySelector(".mes_text")).after(box);
+}
+
 export const combatBubble = new CombatBubble();
 
-// Re-attaches the combat chips from the persisted gm_combat record after ST
-// re-renders the message (swipes, edits, chat reload).
+// Re-attaches the combat chips from the persisted gm_contest / gm_combat
+// record after ST re-renders the message (swipes, edits, chat reload).
 registerAttachmentRestorer((mesEl, msg) => {
     if (!msg?.is_user) return; // chips belong to the player's action only
+    if (msg?.gm_contest?.cards?.groups?.length) {
+        if (!rollAttachment() || mesEl.querySelector(".gm_roll_file")) return;
+        appendRoundCards(mesEl, msg.gm_contest.cards, msg.gm_contest.icon || "");
+        return;
+    }
+    if (Array.isArray(msg?.gm_contest?.chips) && msg.gm_contest.chips.length) {
+        if (!rollAttachment() || mesEl.querySelector(".gm_roll_file")) return;
+        for (const r of msg.gm_contest.chips) {
+            if (r?.title) appendResultChip(mesEl, { icon: r.icon || "fa-hand-fist", title: r.title, tier: r.tier, outcome: r.outcome });
+        }
+        return;
+    }
     const stored = msg?.gm_combat;
     if (!rollAttachment() || !Array.isArray(stored?.groups) || !stored.groups.length) return;
     if (mesEl.querySelector(".gm_roll_file")) return; // already rendered

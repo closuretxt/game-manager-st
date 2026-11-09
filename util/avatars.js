@@ -51,8 +51,8 @@ async function _fromUpload(key) {
 // ---------- name matching ----------
 // Index of the first name that equals the key, else the first whose WORD
 // sequence contains the other's words contiguously and in the same order,
-// in EITHER direction — "Komachi" finds "Komachi Onozuka" and vice versa,
-// but "Aaru" and "Uraa" are different names (no whole word in common).
+// in EITHER direction — "Brann" finds "Brann Holt" and vice versa,
+// but "Dain" and "Nida" are different names (no whole word in common).
 // -1 = none.
 function _findNameIndex(key, names) {
     const exact = names.findIndex(n => n === key);
@@ -171,7 +171,7 @@ export async function extractDominantColor(url) {
 
 // Normalizes an average color into a readable TEXT color: keeps the hue but
 // clamps lightness and saturation, so dark images can't produce dark-on-dark
-// names (Aaru's dark red) and blinding ones don't vibrate.
+// names (a dark red portrait) and blinding ones don't vibrate.
 function _readableColor(r, g, b) {
     const [h, s, l] = _rgbToHsl(r, g, b);
     const L = Math.min(0.78, Math.max(0.6, l));

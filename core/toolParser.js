@@ -6,6 +6,7 @@
 // Supported blocks (see docs/TOOL_TAGS.md for the full reference):
 //   <change_values>   — resource/attribute deltas or absolute values
 //   <set_attributes>  — attribute values
+//   <set_traits>      — free-text details (clothing worn, mood, appearance)
 //   <add_items>       — add items to a character's inventory
 //   <remove_items>    — remove items (qty optional: default removes all)
 //   <update_custom>   — create/update AI-managed custom features
@@ -22,6 +23,8 @@
 //                       are archived, not deleted, and restored on return)
 //   <transfer>        — move a tracked actor between party, roster bench and
 //                       enemy side, keeping their full sheet in every direction
+//   <scene_cast>      — roster rotation: <leave/> benches party characters no
+//                       longer in the scene, <join/> recalls benched ones
 //   <renames>         — rename a tracked actor (party, enemy or roster) in
 //                       place; name-only change, the full sheet survives
 //   <new_characters>  — report NEW characters/enemies entering the scene as
@@ -40,16 +43,23 @@
 // scope it; when omitted the active character is used. <warnings> and
 // <threads> are party-level and <char> resolves party characters AND enemies.
 
-import { extension_settings } from "../../../../extensions.js";
+import { extension_settings, getContext } from "../../../../extensions.js";
 import { extensionName } from "./constants.js";
-import { stateManager } from "./stateManager.js";
+import { gmSettings, containerEnabled } from "./features.js";
+import { stateManager, playerNames } from "./stateManager.js";
 import { progression } from "./progression.js";
 import { logDebug } from "./debug.js";
 import { characterSpawner, spawnReviewEnabled } from "./characterSpawner.js";
+import { bondDefs, isPlayerSheet } from "./bonds.js";
+import { PLAYER_OWNER, chronoConfig, parseDelta, parseScheduleLines } from "./chrono.js";
+import { planRotation } from "./rosterRotation.js";
 
-const BLOCK_TAGS = ["change_values", "set_attributes", "add_items", "remove_items", "update_custom", "set_statuses", "clear_statuses", "use_skills", "grant_exp", "warnings", "threads", "enemies", "transfer", "renames", "deaths", "knockouts", "new_characters"];
+const BLOCK_TAGS = ["change_values", "set_attributes", "set_traits", "add_items", "remove_items", "update_custom", "set_statuses", "clear_statuses", "use_skills", "grant_exp", "warnings", "threads", "enemies", "transfer", "renames", "deaths", "knockouts", "new_characters", "bonds", "chrono", "scene_cast"];
+const CAST_RE = /<(leave|join)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+const BOND_RE = /<(bond_label|bond_thread|bond_status|bond_end|bond_stage)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+const CHRONO_RE = /<(clock_update|new_schedule|plan_new|plan_update|plan_resolve)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
 const BLOCK_RE = new RegExp(`<(${BLOCK_TAGS.join("|")})>([\\s\\S]*?)<\\/\\1>`, "gi");
-const INNER_RE = /<(char|target|enemy|shared|resource|item|attribute|entry|status|warning|warning_clear|thread|thread_clear|passive|skill|exp|death|ko|ko_clear)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
+const INNER_RE = /<(char|target|enemy|shared|resource|item|attribute|trait|entry|status|warning|warning_clear|thread|thread_clear|passive|skill|exp|death|ko|ko_clear)\b([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/gi;
 const ENEMY_RE = /<enemy\b([^>]*?)(?:\/>|>([\s\S]*?)<\/enemy>)/gi;
 const MOVE_RE = /<move\b([^>]*?)(?:\/>|>([\s\S]*?)<\/move>)/gi;
 const RENAME_RE = /<rename\b([^>]*?)(?:\/>|>([\s\S]*?)<\/rename>)/gi;
@@ -166,6 +176,12 @@ function applyAction(blockType, char, action) {
         }
         else if (blockType === "remove_items") {
             ok = stateManager.removeItem(char.id, name, resolveNum(attrs.qty) ?? null);
+        }
+        break;
+    case "trait":
+        // Free-text details (Clothing, Mood...): value attr or tag body.
+        if (blockType === "set_traits") {
+            ok = stateManager.updateTrait(char.id, { name, value: attrs.value ?? content });
         }
         break;
     case "entry":
@@ -324,7 +340,7 @@ function applyEnemiesBlock(raw) {
 // recruitment, demotions.
 function applyTransferBlock(raw) {
     if (!raw) return 0;
-    const s = extension_settings[extensionName];
+    const s = gmSettings();
     let applied = 0;
     MOVE_RE.lastIndex = 0;
     let m;
@@ -393,10 +409,160 @@ function applyRenameBlock(raw) {
     return applied;
 }
 
-// Applies parsed blocks to the state. Returns the number of applied actions.
-export function applyToolBlocks(blocks, { autoCreateChars = false } = {}) {
+// <bonds>: per-action scoped (char="..."), NPCs only — the player's own
+// character is the other side of every bond. `now` = the message being
+// accounted, the settle clock of new/edited statuses.
+function applyBondsBlock(raw, now) {
     let applied = 0;
+    const players = playerNames();
+    BOND_RE.lastIndex = 0;
+    let m;
+    while ((m = BOND_RE.exec(raw || "")) !== null) {
+        const tag = m[1].toLowerCase();
+        const attrs = parseAttrs(m[2] || "");
+        const content = decodeEntities((m[3] ?? "").trim());
+        const char = stateManager.getSheet(attrs.char || "");
+        if (!char || isPlayerSheet(char, players)) {
+            logDebug(`toolParser: skipping <${tag}> — no bond holder named '${attrs.char || ""}'`);
+            continue;
+        }
+        let ok = false;
+        if (tag === "bond_label") {
+            ok = stateManager.setBondLabel(char.id, attrs.text ?? attrs.label ?? content);
+        } else if (tag === "bond_thread" || tag === "bond_status") {
+            // <bond_status> = the v1 name, still accepted.
+            ok = !!stateManager.applyBondStatus(char.id, {
+                name: attrs.name,
+                effect: attrs.effect,
+                ends: attrs.ends,
+                note: attrs.why ?? attrs.note ?? content,
+            }, now);
+        } else if (tag === "bond_end") {
+            ok = !!stateManager.endBondStatus(char.id, attrs.name ?? content, now);
+        } else if (tag === "bond_stage") {
+            const res = stateManager.applyBondStage(char.id, attrs.to ?? attrs.stage ?? content, now);
+            ok = !res.rejected;
+            if (res.rejected) logDebug(`toolParser: <bond_stage char="${char.name}"> rejected — ${res.rejected}`);
+        }
+        if (ok) applied++;
+        else logDebug(`toolParser: NOT applied — <${tag} char="${char.name}"${attrs.name ? ` name="${attrs.name}"` : ""}> (unknown status, unchanged, or no bond bars)`);
+    }
+    return applied;
+}
+
+// <chrono>: the clock first (absolute ONLY while unset — after the anchor
+// the tracker reports elapsed time), then schedules and plans, so a schedule
+// for "the date after the advance" lands on the advanced clock.
+function applyChronoBlock(raw) {
+    const d = stateManager.getData();
+    const cfg = chronoConfig(d);
+    const players = playerNames();
+    const actions = [];
+    CHRONO_RE.lastIndex = 0;
+    let m;
+    while ((m = CHRONO_RE.exec(raw || "")) !== null) {
+        actions.push({ tag: m[1].toLowerCase(), attrs: parseAttrs(m[2] || ""), content: decodeEntities((m[3] ?? "").trim()) });
+    }
+    let applied = 0;
+    const clock = actions.find(a => a.tag === "clock_update");
+    if (clock) {
+        if (!cfg.clock) {
+            if (stateManager.setClock(clock.attrs.date, clock.attrs.time)) applied++;
+            else logDebug("toolParser: <clock_update> skipped — clock unset and no usable date/time");
+        } else {
+            const minutes = parseDelta(clock.attrs, clock.content);
+            if (minutes && stateManager.advanceClock(minutes)) applied++;
+        }
+    }
+    for (const { tag, attrs, content } of actions) {
+        let ok = false;
+        if (tag === "new_schedule") {
+            if (!cfg.schedules_on) continue;
+            const owner = stateManager.resolveChronoOwner(attrs.owner ?? attrs.char, players);
+            // Player-only mode: party schedules are ignored, not stored. A
+            // revision replaces the whole day (the prompt keeps it rare).
+            ok = !!owner && (cfg.schedules_party || owner === PLAYER_OWNER)
+                && !!stateManager.setSchedule(owner, attrs.date || cfg.clock?.date, parseScheduleLines(content));
+        } else if (tag === "plan_new") {
+            if (!cfg.plans_on) continue;
+            ok = !!stateManager.addPlan({ title: attrs.title, date: attrs.date, time: attrs.time, note: attrs.note ?? content })?.created;
+        } else if (tag === "plan_update") {
+            if (!cfg.plans_on) continue;
+            ok = !!stateManager.updatePlan(attrs.title ?? content, { date: attrs.date, time: attrs.time, note: attrs.note });
+        } else if (tag === "plan_resolve") {
+            if (!cfg.plans_on) continue;
+            ok = !!stateManager.resolvePlan(attrs.title ?? content, attrs.outcome ?? attrs.status ?? "kept");
+        } else {
+            continue;
+        }
+        if (ok) applied++;
+        else logDebug(`toolParser: NOT applied — <${tag}${attrs.title ? ` title="${attrs.title}"` : ""}${attrs.owner ? ` owner="${attrs.owner}"` : ""}> (unknown owner/title, duplicate, already resolved or no change)`);
+    }
+    return applied;
+}
+
+// <scene_cast> (roster rotation): <leave name/> benches a party character,
+// <join name/> recalls a benched sheet. Returns { leave: [names], join: [names] }.
+export function parseSceneCast(raw) {
+    const report = { leave: [], join: [] };
+    CAST_RE.lastIndex = 0;
+    let m;
+    while ((m = CAST_RE.exec(raw || "")) !== null) {
+        const attrs = parseAttrs(m[2] || "");
+        const name = String(attrs.name ?? decodeEntities(m[3] ?? "")).trim();
+        if (name) report[m[1].toLowerCase()].push(name);
+    }
+    return report;
+}
+
+// Applied after every other block: the tracker may update a character's
+// sheet and bench them in the same report. Limits (pins, the player, the
+// cap, a never-empty party) are enforced by planRotation.
+function applySceneCast(report) {
+    const plan = planRotation(stateManager.getData(), report, {
+        cap: Math.max(1, Math.trunc(Number(gmSettings().max_party_size) || 6)),
+        keepNames: playerNames(),
+    });
+    // Moves are announced by ui/notifications.js (wraps applyRotation).
+    const moved = stateManager.applyRotation(plan);
+    logDebug(`toolParser: scene cast — out [${moved.out.join(", ")}], in [${moved.in.join(", ")}] (reported leave [${report.leave.join(", ")}], join [${report.join.join(", ")}])`);
+    return moved.out.length + moved.in.length;
+}
+
+// Tool blocks that only touch one tab-toggleable container (core/features.js).
+const BLOCK_CONTAINERS = {
+    add_items: "inventory",
+    remove_items: "inventory",
+    use_skills: "skills",
+    set_statuses: "statuses",
+    clear_statuses: "statuses",
+    update_custom: "custom",
+};
+
+// Applies parsed blocks to the state. Returns the number of applied actions.
+export function applyToolBlocks(blocks, { autoCreateChars = false, now = null } = {}) {
+    let applied = 0;
+    const cast = { leave: [], join: [] };
     for (const block of blocks) {
+        if (block.type === "scene_cast") {
+            if (!gmSettings().feature_roster_rotation) continue;
+            const r = parseSceneCast(block.raw);
+            cast.leave.push(...r.leave);
+            cast.join.push(...r.join);
+            continue;
+        }
+        // Bonds: feature-gated and only once the chat defines bars.
+        if (block.type === "bonds") {
+            if (!gmSettings().feature_bonds || !bondDefs(stateManager.getData()).length) continue;
+            const chat = getContext()?.chat;
+            applied += applyBondsBlock(block.raw, now ?? Math.max(0, (chat?.length || 1) - 1));
+            continue;
+        }
+        if (block.type === "chrono") {
+            if (!gmSettings().feature_chrono) continue;
+            applied += applyChronoBlock(block.raw);
+            continue;
+        }
         // Enemies have their own nested format — handled separately.
         if (block.type === "enemies") {
             applied += applyEnemiesBlock(block.raw);
@@ -425,6 +591,7 @@ export function applyToolBlocks(blocks, { autoCreateChars = false } = {}) {
         }
         // Warnings are party-level — no character scoping.
         if (block.type === "warnings") {
+            if (gmSettings().feature_warnings === false) continue;
             for (const action of block.actions) {
                 if (applyAction(block.type, null, action)) applied++;
             }
@@ -442,7 +609,7 @@ export function applyToolBlocks(blocks, { autoCreateChars = false } = {}) {
         // enemy instead (archived, restored automatically if it returns).
         // Feature-gated: with permadeath off the block is ignored entirely.
         if (block.type === "deaths") {
-            if (extension_settings[extensionName]?.feature_death === false) continue;
+            if (gmSettings().feature_death === false) continue;
             for (const action of block.actions) {
                 const target = stateManager.getCharacter(action.attrs.char || "");
                 if (target) {
@@ -476,11 +643,19 @@ export function applyToolBlocks(blocks, { autoCreateChars = false } = {}) {
             }
             continue;
         }
+        // Containers hidden by the chat's tab toggles are not tracked: their
+        // tags are dropped so hidden data never changes out of sight.
+        const gated = BLOCK_CONTAINERS[block.type];
+        if (gated && !containerEnabled(gated)) {
+            logDebug(`toolParser: skipping <${block.type}> — ${gated} disabled for this chat`);
+            continue;
+        }
         // <shared> actions inside <change_values> are party-level: applied by
         // name against the shared resources, no character scoping.
         if (block.type === "change_values" && block.actions.some(a => a.tag === "shared")) {
+            const sharedOn = containerEnabled("sharedResources");
             for (const action of block.actions) {
-                if (action.tag !== "shared") continue;
+                if (action.tag !== "shared" || !sharedOn) continue;
                 const name = action.attrs.name ?? action.content ?? "";
                 if (stateManager.applySharedDelta(name, { delta: resolveNum(action.attrs.delta), value: resolveNum(action.attrs.value) })) applied++;
             }
@@ -501,6 +676,7 @@ export function applyToolBlocks(blocks, { autoCreateChars = false } = {}) {
             if (applyAction(block.type, char, action)) applied++;
         }
     }
+    if (cast.leave.length || cast.join.length) applied += applySceneCast(cast);
     if (applied > 0) stateManager.emitChange("tool_parser");
     return applied;
 }

@@ -15,15 +15,21 @@ import { saveSettingsDebounced } from "../../../../../script.js";
 import { extensionName } from "../core/constants.js";
 import { gmNotify, logDebug } from "../core/debug.js";
 import { generateProposal, refineProposal, applyProposal } from "../core/setupWizard.js";
+import { getScenarioBriefText } from "../core/scenarioBrief.js";
 import { captureModalScroll, restoreModalScroll } from "../util/scrollKeeper.js";
 import { fadeOutRemove } from "../util/fx.js";
 import { confirmAction } from "./confirmModal.js";
 import { iconBtn } from "./characterView.js";
 import { sheetEditor } from "./sheetEditor.js";
+import { stateManager } from "../core/stateManager.js";
+import { hasTemplate, TEMPLATE_CONTAINERS } from "../core/cardTemplates.js";
+import { bondDefs } from "../core/bonds.js";
+import { chronoConfig } from "../core/chrono.js";
 
 const CONTAINER_LABELS = {
     resources: "res",
     attributes: "attr",
+    traits: "details",
     inventory: "items",
     skills: "skills",
     passives: "passives",
@@ -185,6 +191,10 @@ export const setupWizard = {
             this._sessionQueue();
         });
         body.append(ta);
+        if (getScenarioBriefText()) {
+            body.append($("<div>").addClass("gm_section_hint")
+                .append($("<i>").addClass("fa-solid fa-scroll"), $("<span>").text(" This chat's Scenario Brief is sent along automatically.")));
+        }
 
         // Options row — chat depth and the skip toggle, side by side (the
         // generic gm_field stacks label-over-input; this row stays flat).
@@ -267,6 +277,121 @@ export const setupWizard = {
 
         const body = $("<div>").addClass("gm_wizard_body");
 
+        // Scenario brief — the explanation every later generation reads.
+        // Applied by default only when the chat has none yet; overwriting an
+        // existing brief is an explicit opt-in.
+        const currentBrief = getScenarioBriefText();
+        if (p.applyBrief === undefined) p.applyBrief = !currentBrief;
+        const briefWrap = $("<div>").addClass("gm_list");
+        briefWrap.append($("<div>").addClass("gm_section_header").append(
+            $("<b>").text("Scenario Brief"),
+            $("<span>").addClass("gm_section_hint").text(currentBrief
+                ? "This chat already has a brief (the wizard read it). Tick below to replace it."
+                : "Premise, tone, world rules — every later generation reads it."),
+        ));
+        const briefArea = $("<textarea>").addClass("gm_input gm_brief_area")
+            .attr("placeholder", "No brief proposed — write one or leave empty.")
+            .val(p.brief || "");
+        briefArea.on("input", () => {
+            p.brief = String(briefArea.val() || "");
+            this._sessionQueue();
+        });
+        const applyBox = $("<input>").attr("type", "checkbox").prop("checked", !!p.applyBrief);
+        applyBox.on("change", () => {
+            p.applyBrief = applyBox.prop("checked");
+            this._sessionQueue();
+        });
+        briefWrap.append(briefArea, $("<label>").addClass("checkbox_label").append(applyBox,
+            $("<span>").text(currentBrief ? "Replace the chat's current brief" : "Save as the chat's scenario brief")));
+        body.append(briefWrap);
+
+        // Standard card — the shared stat block. Proposed only when the chat
+        // has none; applying it links every new party character to it.
+        if (p.card && !hasTemplate(stateManager.getData())) {
+            const cardWrap = $("<div>").addClass("gm_list");
+            const cardDel = iconBtn("fa-solid fa-trash").attr("title", "Drop the proposed card");
+            cardDel.on("click", () => {
+                p.card = null;
+                this._renderReview();
+            });
+            cardWrap.append($("<div>").addClass("gm_section_header").append(
+                $("<b>").text("Standard Card"),
+                $("<span>").addClass("gm_section_hint").text("Fields every party character carries; later card edits reach all of them."),
+                cardDel,
+            ));
+            cardWrap.append(sheetEditor(p.card, {
+                containers: TEMPLATE_CONTAINERS,
+                onAdd: () => this._renderReview(),
+                onDelete: () => this._renderReview(),
+                onChange: () => this._sessionQueue(),
+            }));
+            body.append(cardWrap);
+        }
+
+        // Bonds — the chat's relationship bars, proposed only when it has none.
+        if (p.bonds?.length && !bondDefs(stateManager.getData()).length) {
+            const bondsWrap = $("<div>").addClass("gm_list");
+            bondsWrap.append($("<div>").addClass("gm_section_header").append(
+                $("<b>").text("Bond Bars"),
+                $("<span>").addClass("gm_section_hint").text("How NPCs feel about the player (0-100). Moved only by feelings the post-pass reports."),
+            ));
+            const list = $("<div>").addClass("gm_entry_list");
+            p.bonds.forEach((b, i) => {
+                const name = $("<input>").addClass("gm_input").val(b.name).on("input", () => { b.name = name.val(); this._sessionQueue(); });
+                const start = $("<input>").addClass("gm_input gm_bond_start").attr({ type: "number", min: 0, max: 100, title: "Start value" }).val(b.start)
+                    .on("change", () => { b.start = Math.min(100, Math.max(0, Math.trunc(Number(start.val()) || 0))); this._sessionQueue(); });
+                const desc = $("<input>").addClass("gm_input").val(b.description || "").on("input", () => { b.description = desc.val(); this._sessionQueue(); });
+                const del = iconBtn("fa-solid fa-trash").on("click", () => { p.bonds.splice(i, 1); this._renderReview(); });
+                list.append($("<div>").addClass("gm_entry_row").append(
+                    $("<div>").addClass("gm_entry_top").append(
+                        $("<div>").addClass("gm_entry_main").append(name, start),
+                        $("<div>").addClass("gm_entry_actions").append(del),
+                    ),
+                    desc,
+                ));
+            });
+            bondsWrap.append(list);
+            body.append(bondsWrap);
+        }
+
+        // Time — starting clock (only when the chat has none) + plans.
+        const showClock = !!p.clock && !chronoConfig(stateManager.getData()).clock;
+        if (showClock || p.plans?.length) {
+            const timeWrap = $("<div>").addClass("gm_list");
+            timeWrap.append($("<div>").addClass("gm_section_header").append(
+                $("<b>").text("Time"),
+                $("<span>").addClass("gm_section_hint").text("Where the story starts and the plans already made. After this the post-pass only adds elapsed time."),
+            ));
+            const list = $("<div>").addClass("gm_entry_list");
+            if (showClock) {
+                const date = $("<input>").addClass("gm_input").attr({ placeholder: "MM/DD/YYYY", title: "Date" }).val(p.clock.date)
+                    .on("input", () => { p.clock.date = date.val(); this._sessionQueue(); });
+                const time = $("<input>").addClass("gm_input").attr({ type: "time", title: "Time" }).val(p.clock.time)
+                    .on("change", () => { p.clock.time = time.val(); this._sessionQueue(); });
+                const del = iconBtn("fa-solid fa-trash").attr("title", "Don't set the clock").on("click", () => { p.clock = null; this._renderReview(); });
+                list.append($("<div>").addClass("gm_entry_row").append($("<div>").addClass("gm_entry_top").append(
+                    $("<div>").addClass("gm_entry_main").append($("<b>").text("Clock"), date, time),
+                    $("<div>").addClass("gm_entry_actions").append(del),
+                )));
+            }
+            (p.plans || []).forEach((pl, i) => {
+                const title = $("<input>").addClass("gm_input").attr({ placeholder: "What, with whom, where", title: "Plan" }).val(pl.title).on("input", () => { pl.title = title.val(); this._sessionQueue(); });
+                const date = $("<input>").addClass("gm_input").attr({ placeholder: "MM/DD/YYYY", title: "Date (empty = no set day)" }).val(pl.date).on("input", () => { pl.date = date.val(); this._sessionQueue(); });
+                const time = $("<input>").addClass("gm_input").attr({ placeholder: "HH:MM", title: "Time (optional)" }).val(pl.time).on("input", () => { pl.time = time.val(); this._sessionQueue(); });
+                const note = $("<input>").addClass("gm_input").attr("placeholder", "Note (optional)").val(pl.note).on("input", () => { pl.note = note.val(); this._sessionQueue(); });
+                const del = iconBtn("fa-solid fa-trash").on("click", () => { p.plans.splice(i, 1); this._renderReview(); });
+                list.append($("<div>").addClass("gm_entry_row").append(
+                    $("<div>").addClass("gm_entry_top").append(
+                        $("<div>").addClass("gm_entry_main").append(title, date, time),
+                        $("<div>").addClass("gm_entry_actions").append(del),
+                    ),
+                    note,
+                ));
+            });
+            timeWrap.append(list);
+            body.append(timeWrap);
+        }
+
         // Party — full sheets, capped.
         const partyWrap = $("<div>").addClass("gm_list");
         partyWrap.append($("<div>").addClass("gm_section_header").append(
@@ -293,6 +418,8 @@ export const setupWizard = {
                 .filter(k => (char[k] || []).length)
                 .map(k => `${char[k].length} ${CONTAINER_LABELS[k]}`)
                 .join(", ") || "empty sheet";
+            const bondHead = char.bond?.stage || char.bond?.label || "";
+            const bondNote = bondHead ? ` · Bond: ${bondHead}${char.bond.values ? ` (${char.bond.values})` : ""}` : "";
             const del = iconBtn("fa-solid fa-trash");
             del.on("click", () => {
                 this._expanded.delete(char);
@@ -304,7 +431,7 @@ export const setupWizard = {
                     $("<div>").addClass("gm_entry_main").append(chevron, name),
                     $("<div>").addClass("gm_entry_actions").append(del),
                 ),
-                $("<div>").addClass("gm_entry_desc").text(summary),
+                $("<div>").addClass("gm_entry_desc").text(summary + bondNote),
             );
             if (open) row.append(this._sheetEditor(char));
             partyList.append(row);
